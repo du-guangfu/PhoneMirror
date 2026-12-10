@@ -1,0 +1,19 @@
+# 运行时生成，含设备序列号与解锁坐标缓存
+settings.json
+keypad_cache*.json
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# adb / platform-tools（体积大，请自行下载）
+tools/platform-tools/
+tools/platform-tools.zip
+tools/test-screen.png
+
+# 临时截图
+_check.png
+_*.png
+
+!assets/*.png
