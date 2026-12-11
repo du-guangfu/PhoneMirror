@@ -944,6 +944,8 @@ class PhoneMirrorApp:
         self.link_down = False
         self.last_log_text = ""
         self.last_log_time = 0.0
+        # 启动后只自动重连一次，失败了别每 5 秒重试
+        self._auto_reconnect_tried = False
         # Keyguard PIN pad learned from the accessibility tree: screencap is
         # blocked while the bouncer is up, but the layout is still readable.
         self.keypad_map: dict[str, tuple[int, int]] = {}
@@ -2052,6 +2054,11 @@ class PhoneMirrorApp:
                 self._set_status(
                     f"手机未连接（存了 {len(saved)} 个地址，选中后点「连接」重连）"
                 )
+                # 启动时先替用户试一次：程序放了一整晚，谁也不想每次都手动点「连接」
+                if not self._auto_reconnect_tried and not self.serial:
+                    self._auto_reconnect_tried = True
+                    self._log(f"手机没在线，按存过的地址自动重连一次：{saved[0]['serial']}")
+                    self._reconnect_saved(saved[0]["serial"], quiet=True)
             else:
                 self.device_var.set("")
                 self._set_status("未发现已授权的安卓设备", error=True)
@@ -2092,7 +2099,7 @@ class PhoneMirrorApp:
             return
         self.activate_serial(serial)
 
-    def _reconnect_saved(self, serial: str) -> None:
+    def _reconnect_saved(self, serial: str, quiet: bool = False) -> None:
         if self.quick_busy:
             return
         host, _, port = serial.rpartition(":")
@@ -2103,13 +2110,18 @@ class PhoneMirrorApp:
                 self.controller.connect_tcp(host, int(port))
             except (ADBError, ValueError) as exc:
                 message = f"重连 {serial} 失败：{exc}"
-                self.root.after(0, lambda m=message: self._saved_failed(serial, m))
+                self.root.after(0, lambda m=message: self._saved_failed(serial, m, quiet))
                 return
             self.root.after(0, lambda: self.activate_serial(serial))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _saved_failed(self, serial: str, message: str) -> None:
+    def _saved_failed(self, serial: str, message: str, quiet: bool = False) -> None:
+        if quiet:
+            # 程序刚起来时的自动尝试：手机可能只是关着，别拿红字吓人
+            self._log(f"自动重连没成功（{serial}），可以在下拉框里选中它再点「连接」")
+            self._set_status("手机未连接，可从下拉框选已存地址重连")
+            return
         self._set_status(message, error=True)
         self._log(message)
         if self.controller.is_network_serial(serial):
