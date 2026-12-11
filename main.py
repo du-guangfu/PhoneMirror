@@ -5,6 +5,8 @@ import ctypes
 import json
 import math
 import queue
+import random
+import re
 import sys
 import threading
 import time
@@ -74,13 +76,20 @@ DEFAULT_SETTINGS: dict = {
     "pin": "0000",
     "pattern": False,
     "last_device": "",
+    # 连过的无线地址都记下来：手机 IP 没变、但程序重开或电脑重启后就找不到它了，
+    # 这里就是那份「存过的 IP」清单。最新的排前面。
+    # [{"serial": "192.168.1.100:5555", "model": "SM_G9750", "last_seen": "2026-12-11 09:20"}]
+    "wifi_history": [],
     "schedule": {
         "enabled": False,
         # 每个时间点一条：想早上和下班各跑一次就加两条
         # [{"hour": 8, "minute": 50, "mode": "workday", "last_run": ""}]
+        # 区间随机的那条多三个字段：rand / end_hour / end_minute
         "entries": [],
     },
 }
+
+MAX_WIFI_HISTORY = 8
 
 SCHEDULE_MODES: list[tuple[str, str]] = [
     ("workday", "工作日（周一至周五）"),
@@ -90,9 +99,16 @@ SCHEDULE_MODES: list[tuple[str, str]] = [
 
 MODE_SHORT = {"workday": "工作日", "everyday": "每天", "once": "一次"}
 
+PICK_FMT = "%Y-%m-%d %H:%M"
+
 
 def normalize_entry(raw: dict) -> dict | None:
-    """把一条定时配置洗成固定形状，脏数据返回 None（用完就丢）。"""
+    """把一条定时配置洗成固定形状，脏数据返回 None（用完就丢）。
+
+    区间随机的条目多三个字段：`rand` / `end_hour` / `end_minute`，外加一个
+    `pick`（当天抽中的执行时刻，"2026-12-11 08:26"）。`pick` 必须留住——界面显示的
+    「下次 08:26」和实际触发的时刻得是同一个，不能每读一遍就重抽一次。
+    """
     try:
         hour = int(raw.get("hour"))
         minute = int(raw.get("minute"))
@@ -103,12 +119,35 @@ def normalize_entry(raw: dict) -> dict | None:
     mode = raw.get("mode")
     if mode not in dict(SCHEDULE_MODES):
         mode = "workday"
-    return {
+    entry = {
         "hour": hour,
         "minute": minute,
         "mode": mode,
         "last_run": str(raw.get("last_run") or ""),
     }
+
+    rand = bool(raw.get("rand"))
+    end_hour = end_minute = 0
+    if rand:
+        try:
+            end_hour = int(raw.get("end_hour"))
+            end_minute = int(raw.get("end_minute"))
+        except (TypeError, ValueError):
+            rand = False
+        else:
+            if not (0 <= end_hour <= 23 and 0 <= end_minute <= 59):
+                rand = False
+            elif (end_hour, end_minute) <= (hour, minute):
+                # 区间必须往后：08:30~08:20 这种是填错了，直接当普通时间点
+                rand = False
+    if rand:
+        entry["rand"] = True
+        entry["end_hour"] = end_hour
+        entry["end_minute"] = end_minute
+        pick = str(raw.get("pick") or "")
+        if len(pick) == 16:
+            entry["pick"] = pick
+    return entry
 
 
 class CaptureThread(threading.Thread):
@@ -366,6 +405,19 @@ class WirelessDialog(tk.Toplevel):
         self.port_var = tk.StringVar(value="5555")
         ttk.Entry(addr, textvariable=self.port_var, width=7).pack(side="left", padx=(6, 0))
 
+        # 存过的地址：手机 IP 一变或者程序放久了，这里就是那份记忆
+        hist = ttk.Frame(pad)
+        hist.pack(fill="x", pady=(10, 0))
+        ttk.Label(hist, text="存过的地址").pack(side="left")
+        self.hist_var = tk.StringVar()
+        self.hist_combo = ttk.Combobox(
+            hist, textvariable=self.hist_var, width=26, state="readonly"
+        )
+        self.hist_combo.pack(side="left", padx=(6, 6))
+        self.hist_combo.bind("<<ComboboxSelected>>", self._pick_history)
+        ttk.Button(hist, text="删除", width=6, command=self._drop_history).pack(side="left")
+        self._fill_history()
+
         self.usb_btn = ttk.Button(
             pad, text="用 USB 开启无线（推荐）", style="Primary.TButton", command=self._via_usb
         )
@@ -402,6 +454,45 @@ class WirelessDialog(tk.Toplevel):
         self._prefill_ip()
 
     # ---------- 内部 ----------
+
+    def _fill_history(self) -> None:
+        self._hist_map: dict[str, str] = {}
+        values: list[str] = []
+        for item in self.app._wifi_history():
+            label = f"{item.get('model') or '未知'} · {item['serial']}"
+            self._hist_map[label] = item["serial"]
+            values.append(label)
+        self.hist_combo["values"] = values
+        self.hist_combo.configure(state="readonly")
+        if values:
+            self.hist_var.set(values[0])
+            self._apply_history(values[0])
+        else:
+            self.hist_var.set("")
+
+    def _apply_history(self, label: str) -> None:
+        serial = self._hist_map.get(label)
+        if not serial:
+            return
+        if self.controller.is_network_serial(serial):
+            host, _, port = serial.rpartition(":")
+            if host and port.isdigit():
+                self.ip_var.set(host)
+                self.port_var.set(port)
+                return
+        self.ip_var.set(serial)
+
+    def _pick_history(self, _event=None) -> None:
+        self._apply_history(self.hist_var.get())
+
+    def _drop_history(self) -> None:
+        serial = self._hist_map.get(self.hist_var.get())
+        if not serial:
+            self.status_var.set("这里还没有存过的地址")
+            return
+        self.app.forget_wireless(serial)
+        self._fill_history()
+        self.status_var.set(f"已从记忆里删掉 {serial}")
 
     def _prefill_ip(self) -> None:
         serial = self.app.serial
@@ -574,23 +665,52 @@ class ScheduleDialog(tk.Toplevel):
         edit = ttk.Frame(box)
         edit.pack(fill="x", pady=(8, 0))
         self.hour_var = tk.StringVar(value="08")
-        self.minute_var = tk.StringVar(value="50")
+        self.minute_var = tk.StringVar(value="20")
+        ttk.Label(edit, text="时间").pack(side="left")
         ttk.Spinbox(
             edit, from_=0, to=23, width=4, textvariable=self.hour_var, format="%02.0f", wrap=True
-        ).pack(side="left")
+        ).pack(side="left", padx=(4, 0))
         ttk.Label(edit, text=":").pack(side="left")
         ttk.Spinbox(
             edit, from_=0, to=59, width=4, textvariable=self.minute_var, format="%02.0f", wrap=True
-        ).pack(side="left", padx=(2, 8))
+        ).pack(side="left")
+        ttk.Label(edit, text="到").pack(side="left", padx=(10, 4))
+        self.end_hour_var = tk.StringVar(value="08")
+        self.end_minute_var = tk.StringVar(value="30")
+        self.end_hour_spin = ttk.Spinbox(
+            edit, from_=0, to=23, width=4, textvariable=self.end_hour_var, format="%02.0f", wrap=True
+        )
+        self.end_hour_spin.pack(side="left")
+        ttk.Label(edit, text=":").pack(side="left")
+        self.end_minute_spin = ttk.Spinbox(
+            edit, from_=0, to=59, width=4, textvariable=self.end_minute_var, format="%02.0f", wrap=True
+        )
+        self.end_minute_spin.pack(side="left")
+        self.end_hour_spin.configure(state="disabled")
+        self.end_minute_spin.configure(state="disabled")
+
+        # 区间随机：勾上后「时间 ~ 到」变成一个窗口，程序在里面随机挑一分钟执行；
+        # 抽中的点写进条目里，界面显示的时刻就是真会执行的时刻。
+        self.rand_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            box,
+            text="区间随机（在上面那个区间里随机挑一分钟执行）",
+            variable=self.rand_var,
+            command=self._toggle_rand,
+        ).pack(anchor="w", pady=(6, 0))
+
+        edit2 = ttk.Frame(box)
+        edit2.pack(fill="x", pady=(8, 0))
+        ttk.Label(edit2, text="重复").pack(side="left")
         self.mode_var = tk.StringVar(value=SCHEDULE_MODES[0][1])
         ttk.Combobox(
-            edit,
+            edit2,
             textvariable=self.mode_var,
-            width=16,
+            width=18,
             state="readonly",
             values=[label for _key, label in SCHEDULE_MODES],
-        ).pack(side="left")
-        ttk.Button(edit, text="添加", command=self._add).pack(side="left", padx=(8, 0))
+        ).pack(side="left", padx=(4, 8))
+        ttk.Button(edit2, text="添加", command=self._add).pack(side="left")
 
         row = ttk.Frame(box)
         row.pack(fill="x", pady=(6, 0))
@@ -602,10 +722,17 @@ class ScheduleDialog(tk.Toplevel):
 
         ttk.Label(
             pad,
-            text="提示：锁屏密码 / 图案点序用的是主界面上填的那一份。",
+            text="勾上「区间随机」后，「时间 ~ 到」就是一个窗口：程序在里面随机挑一分钟执行，\n"
+                 "每天挑的点都不一样。窗口里没跑成的话，超出 5 分钟后不再补。",
             style="Hint.TLabel",
             justify="left",
         ).pack(anchor="w", pady=(10, 0))
+        ttk.Label(
+            pad,
+            text="提示：锁屏密码 / 图案点序用的是主界面上填的那一份。",
+            style="Hint.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(4, 0))
 
         buttons = ttk.Frame(pad)
         buttons.pack(fill="x", pady=(12, 0))
@@ -629,14 +756,22 @@ class ScheduleDialog(tk.Toplevel):
         y = root.winfo_rooty() + max(0, (root.winfo_height() - self.winfo_height()) // 2)
         self.geometry(f"+{x}+{y}")
 
+    def _toggle_rand(self) -> None:
+        state = "normal" if self.rand_var.get() else "disabled"
+        self.end_hour_spin.configure(state=state)
+        self.end_minute_spin.configure(state=state)
+
     def _render(self) -> None:
         self.entries.sort(key=lambda e: (int(e["hour"]), int(e["minute"]), str(e.get("mode"))))
         self.listbox.delete(0, "end")
         for entry in self.entries:
             when = f"{int(entry['hour']):02d}:{int(entry['minute']):02d}"
+            tag = " 随机" if entry.get("rand") else ""
+            if entry.get("rand"):
+                when += f"~{int(entry['end_hour']):02d}:{int(entry['end_minute']):02d}"
             mode = MODE_SHORT.get(entry.get("mode"), "")
             done = "  已执行" if entry.get("mode") == "once" and entry.get("last_run") else ""
-            self.listbox.insert("end", f"{when}    {mode}{done}")
+            self.listbox.insert("end", f"{when}  {mode}{tag}{done}")
         self._refresh_next()
 
     def _refresh_next(self) -> None:
@@ -652,7 +787,22 @@ class ScheduleDialog(tk.Toplevel):
             self.next_var.set("这些时间点都跑过了")
             return
         nxt = min(runs)
-        self.next_var.set(f"下次 {nxt:%m-%d %H:%M}（{'一二三四五六日'[nxt.weekday()]}）")
+        # 区间随机的条目要显示抽中的那一刻，不然「下次 08:26」看着像凭空来的
+        random_entry = next(
+            (
+                entry
+                for entry in self.entries
+                if entry.get("rand") and self.app._entry_next_run(entry, now) == nxt
+            ),
+            None,
+        )
+        tail = ""
+        if random_entry:
+            tail = (
+                f" · 区间 {int(random_entry['hour']):02d}:{int(random_entry['minute']):02d}"
+                f"~{int(random_entry['end_hour']):02d}:{int(random_entry['end_minute']):02d}"
+            )
+        self.next_var.set(f"下次 {nxt:%m-%d %H:%M}（{'一二三四五六日'[nxt.weekday()]}）{tail}")
 
     def _read_spin(self) -> tuple[int, int] | None:
         try:
@@ -666,6 +816,18 @@ class ScheduleDialog(tk.Toplevel):
             return None
         return hour, minute
 
+    def _read_end(self) -> tuple[int, int] | None:
+        try:
+            hour = int(self.end_hour_var.get())
+            minute = int(self.end_minute_var.get())
+        except ValueError:
+            self.next_var.set("区间的结束时间要填 0-23 与 0-59")
+            return None
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            self.next_var.set("区间的结束时间要填 0-23 与 0-59")
+            return None
+        return hour, minute
+
     def _add(self) -> None:
         parsed = self._read_spin()
         if parsed is None:
@@ -674,13 +836,27 @@ class ScheduleDialog(tk.Toplevel):
         mode = next(
             (key for key, label in SCHEDULE_MODES if label == self.mode_var.get()), "workday"
         )
-        if any(
-            e["hour"] == hour and e["minute"] == minute and e.get("mode") == mode
+        entry = {"hour": hour, "minute": minute, "mode": mode, "last_run": ""}
+        if self.rand_var.get():
+            end = self._read_end()
+            if end is None:
+                return
+            if end <= (hour, minute):
+                self.next_var.set("区间要往后：结束时间得晚于开始时间")
+                return
+            entry.update({"rand": True, "end_hour": end[0], "end_minute": end[1]})
+        duplicate = any(
+            e["hour"] == hour
+            and e["minute"] == minute
+            and e.get("mode") == mode
+            and bool(e.get("rand")) == bool(entry.get("rand"))
+            and (not entry.get("rand") or (e.get("end_hour"), e.get("end_minute")) == (entry.get("end_hour"), entry.get("end_minute")))
             for e in self.entries
-        ):
+        )
+        if duplicate:
             self.next_var.set("这个时间点已经有了")
             return
-        self.entries.append({"hour": hour, "minute": minute, "mode": mode, "last_run": ""})
+        self.entries.append(entry)
         self._render()
 
     def _remove(self) -> None:
@@ -704,6 +880,11 @@ class ScheduleDialog(tk.Toplevel):
         else:
             listed = "、".join(
                 f"{int(e['hour']):02d}:{int(e['minute']):02d} {MODE_SHORT.get(e['mode'], '')}"
+                + (
+                    f"（随机 {int(e['end_hour']):02d}:{int(e['end_minute']):02d} 内）"
+                    if e.get("rand")
+                    else ""
+                )
                 for e in cfg["entries"]
             )
             self.app._log(f"定时任务已{'启用' if cfg['enabled'] else '关闭'}：{listed}")
@@ -1003,6 +1184,26 @@ class PhoneMirrorApp:
                 # 旧版只有单个时间点：自动升级成一条，不让用户白设一次
                 legacy = normalize_entry(schedule)
                 cfg["entries"] = [legacy] if legacy else []
+
+        history = data.get("wifi_history")
+        cleaned: list[dict] = []
+        seen: set[str] = set()
+        if isinstance(history, list):
+            for item in history:
+                if not isinstance(item, dict):
+                    continue
+                serial = str(item.get("serial") or "").strip()
+                if not serial or serial in seen:
+                    continue
+                seen.add(serial)
+                cleaned.append(
+                    {
+                        "serial": serial,
+                        "model": str(item.get("model") or ""),
+                        "last_seen": str(item.get("last_seen") or ""),
+                    }
+                )
+        data["wifi_history"] = cleaned[:MAX_WIFI_HISTORY]
         return data
 
     def _save_settings(self) -> None:
@@ -1039,9 +1240,20 @@ class PhoneMirrorApp:
         if not isinstance(entries, list):
             entries = []
             cfg["entries"] = entries
-        cfg["entries"] = [
-            entry for entry in (normalize_entry(e) for e in entries if isinstance(e, dict)) if entry
-        ]
+        # 就地洗数据而不是每读一次重建一批 dict：区间随机抽中的 `pick` 存在条目里，
+        # 一旦对象被换掉，界面显示的「下次 08:26」和真正触发的时刻就对不上了。
+        cleaned: list[dict] = []
+        for raw in entries:
+            if not isinstance(raw, dict):
+                continue
+            clean = normalize_entry(raw)
+            if not clean:
+                continue
+            raw.clear()
+            raw.update(clean)
+            cleaned.append(raw)
+        if len(cleaned) != len(entries):
+            entries[:] = cleaned
         return cfg
 
     @staticmethod
@@ -1050,6 +1262,43 @@ class PhoneMirrorApp:
             return day.weekday() < 5
         return True
 
+    @staticmethod
+    def _entry_window(entry: dict, day: datetime) -> tuple[datetime, datetime]:
+        """这条时间点在 `day` 那天的执行窗口；普通条目首尾同一个时刻。"""
+        start = day.replace(
+            hour=int(entry["hour"]), minute=int(entry["minute"]), second=0, microsecond=0
+        )
+        if not entry.get("rand"):
+            return start, start
+        end = day.replace(
+            hour=int(entry["end_hour"]),
+            minute=int(entry["end_minute"]),
+            second=0,
+            microsecond=0,
+        )
+        return start, end
+
+    def _entry_pick(self, entry: dict, day: datetime) -> datetime:
+        """区间随机：当天第一次问时抽一个点，之后当天不再变。
+
+        存进条目而不是每次现算，是为了「界面上显示 08:26」就等于「真的 08:26 跑」。
+        """
+        start, end = self._entry_window(entry, day)
+        stamp = str(entry.get("pick") or "")
+        if stamp[:10] == f"{day:%Y-%m-%d}":
+            try:
+                picked = datetime.strptime(stamp, PICK_FMT)
+            except ValueError:
+                picked = None
+            if picked is not None and start <= picked <= end:
+                return picked
+        span = int((end - start).total_seconds())
+        # 抽到区间两端也允许，但点得是整分钟，跟界面上的时:分对得上
+        offset = random.randint(0, span // 60) * 60 if span >= 60 else 0
+        picked = start + timedelta(seconds=offset)
+        entry["pick"] = picked.strftime(PICK_FMT)
+        return picked
+
     def _entry_next_run(self, entry: dict, now: datetime | None = None) -> datetime | None:
         """这条时间点的下一次执行时刻；一次性且已跑过就没有了。"""
         if entry.get("mode") == "once" and entry.get("last_run"):
@@ -1057,11 +1306,16 @@ class PhoneMirrorApp:
         now = now or datetime.now()
         for offset in range(0, 8):
             day = now + timedelta(days=offset)
-            target = day.replace(
-                hour=int(entry["hour"]), minute=int(entry["minute"]), second=0, microsecond=0
-            )
-            if target > now and self._entry_allows_day(entry, day):
-                return target
+            if not self._entry_allows_day(entry, day):
+                continue
+            start, end = self._entry_window(entry, day)
+            if entry.get("rand"):
+                # 只要窗口还没过完，今天这一趟就还可能在等（电脑刚从睡眠醒来也算）
+                if now <= end:
+                    return self._entry_pick(entry, day)
+                continue
+            if start > now:
+                return start
         return None
 
     def _next_schedule_run(self, cfg: dict | None = None) -> datetime | None:
@@ -1085,7 +1339,9 @@ class PhoneMirrorApp:
         if len(entries) == 1:
             entry = entries[0]
             when = f"{int(entry['hour']):02d}:{int(entry['minute']):02d}"
-            return f"{MODE_SHORT.get(entry.get('mode'), '')} {when}"
+            if entry.get("rand"):
+                when += f"~{int(entry['end_hour']):02d}:{int(entry['end_minute']):02d}"
+            return f"{MODE_SHORT.get(entry.get('mode'), '')} {when}{' 随机' if entry.get('rand') else ''}"
         return f"{len(entries)} 个时间·最近 {nearest:%H:%M}"
 
     def _refresh_schedule_btn(self) -> None:
@@ -1115,14 +1371,26 @@ class PhoneMirrorApp:
         if not cfg.get("enabled") or not cfg["entries"]:
             return
         now = datetime.now()
-        due: list[dict] = []
+        grace = timedelta(seconds=300)
+        due: list[tuple[dict, datetime]] = []
         for entry in cfg["entries"]:
             if not self._entry_allows_day(entry, now):
                 continue
-            target = now.replace(
-                hour=int(entry["hour"]), minute=int(entry["minute"]), second=0, microsecond=0
-            )
-            delta = (now - target).total_seconds()
+            start, end = self._entry_window(entry, now)
+            if entry.get("rand"):
+                # 抽中的点还没到就先等着；窗口结束后 5 分钟仍允许补跑
+                if now < start or now > end + grace:
+                    continue
+                picked = self._entry_pick(entry, now)
+                if now < picked:
+                    continue
+                key = f"{now:%Y-%m-%d} 随机 {start:%H:%M}-{end:%H:%M}"
+                if entry.get("last_run") == key:
+                    continue
+                entry["last_run"] = key
+                due.append((entry, picked))
+                continue
+            delta = (now - start).total_seconds()
             # 只认目标时刻之后的 5 分钟：程序刚启动、电脑刚唤醒时补跑半夜的班毫无意义。
             if not (0 <= delta <= 300):
                 continue
@@ -1130,18 +1398,18 @@ class PhoneMirrorApp:
             if entry.get("last_run") == key:
                 continue
             entry["last_run"] = key
-            due.append(entry)
+            due.append((entry, start))
         if not due:
             return
         self._save_settings()
         self._refresh_schedule_btn()
-        stamps = "、".join(f"{int(e['hour']):02d}:{int(e['minute']):02d}" for e in due)
+        stamps = "、".join(f"{run:%H:%M}" for _entry, run in due)
         self._log(f"定时任务触发（{stamps}）：一键解锁 + 打开钉钉")
         # 同一分钟撞车的多个时间点只跑一次，别解锁两遍
         self._run_scheduled_job()
 
     def _ensure_device_for_job(self) -> tuple[bool, str]:
-        """开跑前把设备弄上线：当前设备 → 扫一遍 → 按上次记忆重连。"""
+        """开跑前把设备弄上线：当前设备 → 扫一遍 → 按记下的地址逐个重连。"""
         if self.serial:
             try:
                 if self.controller.connect(self.serial).state == "device":
@@ -1156,16 +1424,25 @@ class PhoneMirrorApp:
         pick = next((d for d in online if d.serial == remembered), None) or (online[0] if online else None)
         if pick is not None:
             return (True, "") if self.activate_serial(pick.serial) else (False, "设备连接失败")
-        # 无线设备掉线后不会自己回来，按记忆的 ip:port 重连一次
+        # 无线设备掉线后不会自己回来。按存过的地址一个个试（最新的先试），
+        # 手机换了 IP 的时候，靠后面的旧地址还有机会撞上。
+        candidates: list[str] = []
         if remembered and self.controller.is_network_serial(remembered):
-            host, _, port = remembered.rpartition(":")
+            candidates.append(remembered)
+        candidates += [item["serial"] for item in self._wifi_history()]
+        errors: list[str] = []
+        for serial in dict.fromkeys(candidates):
+            host, _, port = serial.rpartition(":")
             try:
                 self.controller.connect_tcp(host, int(port))
             except (ADBError, ValueError) as exc:
-                return False, f"手机不在线：{exc}"
-            if self.activate_serial(remembered):
+                errors.append(f"{serial}：{exc}")
+                continue
+            if self.activate_serial(serial):
                 return True, ""
-            return False, "手机不在线，请检查 Wi-Fi"
+            errors.append(f"{serial}：连接上了但不可用")
+        if errors:
+            return False, f"手机不在线（试了 {len(errors)} 个地址），请检查 Wi-Fi"
         return False, "没有可用设备，请先连接手机"
 
     def _run_scheduled_job(self) -> None:
@@ -1691,21 +1968,98 @@ class PhoneMirrorApp:
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
 
+    # ------------------------------------------------------------------ 无线地址记忆
+    def _wifi_history(self) -> list[dict]:
+        """存过的无线地址（最新在前）。只留 ip:port / 无线调试这类能重连的序列号。"""
+        raw = self.settings.get("wifi_history")
+        items: list[dict] = []
+        seen: set[str] = set()
+        for item in raw if isinstance(raw, list) else []:
+            if not isinstance(item, dict):
+                continue
+            serial = str(item.get("serial") or "").strip()
+            if not serial or serial in seen:
+                continue
+            if not ADBController.is_network_serial(serial):
+                continue
+            seen.add(serial)
+            items.append(
+                {
+                    "serial": serial,
+                    "model": str(item.get("model") or ""),
+                    "last_seen": str(item.get("last_seen") or ""),
+                }
+            )
+        items = items[:MAX_WIFI_HISTORY]
+        self.settings["wifi_history"] = items
+        return items
+
+    def remember_wireless(self, serial: str, model: str = "") -> bool:
+        """把这次连上的无线地址记到最前面；有变化返回 True（由调用方决定何时落盘）。"""
+        if not serial or not ADBController.is_network_serial(serial):
+            return False
+        items = [item for item in self._wifi_history() if item["serial"] != serial]
+        items.insert(
+            0,
+            {
+                "serial": serial,
+                "model": (model or "").strip(),
+                "last_seen": f"{datetime.now():%Y-%m-%d %H:%M}",
+            },
+        )
+        items = items[:MAX_WIFI_HISTORY]
+        if items == self.settings.get("wifi_history"):
+            return False
+        self.settings["wifi_history"] = items
+        return True
+
+    def forget_wireless(self, serial: str) -> None:
+        items = [item for item in self._wifi_history() if item["serial"] != serial]
+        self.settings["wifi_history"] = items
+        self._save_settings()
+
+    @staticmethod
+    def _serial_from_display(text: str) -> str:
+        """从「型号 (序列号) · 未连接」里取出序列号。
+
+        不能用 split("(")[-1]：已存设备带后缀，会把后缀一起切进来。
+        """
+        match = re.search(r"\(([^()]+)\)", text or "")
+        return match.group(1).strip() if match else (text or "").strip()
+
+    @staticmethod
+    def _saved_display(item: dict) -> str:
+        name = item.get("model") or "已存设备"
+        return f"{name} ({item['serial']}) · 未连接"
+
     def refresh_devices(self, quiet: bool = False) -> None:
         try:
             devices = self.controller.list_devices()
             online = [d for d in devices if d.state == "device"]
+            online_serials = {d.serial for d in online}
             values = [d.display_name for d in online]
+            # 手机不在线时，列表里也别空着：存过的地址要能选，选中就按它重连
+            saved = [item for item in self._wifi_history() if item["serial"] not in online_serials]
+            values += [self._saved_display(item) for item in saved]
             self.device_combo["values"] = values
-            if values:
+            if online:
                 if self.device_var.get() not in values:
                     self.device_var.set(values[0])
                 self._set_status(f"发现 {len(online)} 台可用设备")
+            elif saved:
+                if self.device_var.get() not in values:
+                    self.device_var.set(self._saved_display(saved[0]))
+                self._set_status(
+                    f"手机未连接（存了 {len(saved)} 个地址，选中后点「连接」重连）"
+                )
             else:
                 self.device_var.set("")
                 self._set_status("未发现已授权的安卓设备", error=True)
             if values or not quiet:
-                self._log(f"设备列表：{len(online)} 台可用")
+                self._log(
+                    f"设备列表：{len(online)} 台可用"
+                    + (f"，{len(saved)} 个已存地址" if saved else "")
+                )
             if online and not self.serial:
                 self.connect_device()
         except ADBError as exc:
@@ -1724,8 +2078,42 @@ class PhoneMirrorApp:
         if not selected:
             self._set_status("请先选择设备", error=True)
             return
-        serial = selected.rsplit("(", 1)[-1].rstrip(")")
+        serial = self._serial_from_display(selected)
+        if not serial:
+            self._set_status("请先选择设备", error=True)
+            return
+        try:
+            online = {d.serial for d in self.controller.list_devices() if d.state == "device"}
+        except ADBError:
+            online = set()
+        if serial not in online and self.controller.is_network_serial(serial):
+            # 存过的地址，手机这会儿没挂在线：先 adb connect 一次再接管
+            self._reconnect_saved(serial)
+            return
         self.activate_serial(serial)
+
+    def _reconnect_saved(self, serial: str) -> None:
+        if self.quick_busy:
+            return
+        host, _, port = serial.rpartition(":")
+        self._set_status(f"正在重连 {serial}…")
+
+        def work() -> None:
+            try:
+                self.controller.connect_tcp(host, int(port))
+            except (ADBError, ValueError) as exc:
+                message = f"重连 {serial} 失败：{exc}"
+                self.root.after(0, lambda m=message: self._saved_failed(serial, m))
+                return
+            self.root.after(0, lambda: self.activate_serial(serial))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _saved_failed(self, serial: str, message: str) -> None:
+        self._set_status(message, error=True)
+        self._log(message)
+        if self.controller.is_network_serial(serial):
+            self._log("手机 IP 可能变了：在手机上重看「无线调试」页，或用数据线连一次重新开启无线")
 
     def activate_serial(self, serial: str) -> bool:
         """把某个序列号设为当前设备，USB / 无线走同一条路径。"""
@@ -1734,9 +2122,12 @@ class PhoneMirrorApp:
             self.phone_size = self.controller.screen_size(serial)
             previous = self.serial
             self.serial = serial
-            # 定时任务无人值守：记住这台设备的序列号，掉线后能自己找回来
-            if self.settings.get("last_device") != serial:
-                self.settings["last_device"] = serial
+            # 定时任务无人值守：记住这台设备的序列号，掉线后能自己找回来；
+            # 无线的再单独记一份地址，列表里随时能选回来重连。
+            changed = self.settings.get("last_device") != serial
+            self.settings["last_device"] = serial
+            changed = self.remember_wireless(serial, self.device_info.model) or changed
+            if changed:
                 self._save_settings()
             self.connect_btn.configure(state="disabled")
             self.disconnect_btn.configure(state="normal")
