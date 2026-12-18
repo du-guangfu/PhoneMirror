@@ -11,6 +11,8 @@ CoCreateInstance 拿 IShellLinkW + IPersistFile，纯标准库实现。
 from __future__ import annotations
 
 import ctypes
+import os
+import shutil
 import sys
 from ctypes import POINTER, byref, c_int, c_void_p, c_wchar_p, wintypes
 from pathlib import Path
@@ -19,6 +21,15 @@ PROJECT = Path(__file__).resolve().parent.parent
 LAUNCHER = PROJECT / "start.bat"
 ICON = PROJECT / "tools" / "app.ico"
 DEFAULT_NAME = "PhoneMirror 手机投屏.lnk"
+
+
+def find_pythonw() -> Path | None:
+    """优先找 Python312 的 pythonw.exe（GUI 版解释器，启动时不会带黑窗口）。"""
+    cand = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Python/Python312/pythonw.exe"
+    if cand.exists():
+        return cand
+    found = shutil.which("pythonw")
+    return Path(found) if found else None
 
 
 class GUID(ctypes.Structure):
@@ -79,6 +90,7 @@ def make_shortcut(
     icon: Path | None = None,
     description: str = "",
     show_cmd: int = 1,
+    arguments: str = "",
 ) -> Path:
     ole32 = ctypes.windll.ole32
     ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
@@ -98,7 +110,7 @@ def make_shortcut(
     for slot, value in (
         (SLOT_SET_PATH, str(target)),
         (SLOT_SET_WORKING_DIR, str(working_dir)),
-        (SLOT_SET_ARGUMENTS, ""),
+        (SLOT_SET_ARGUMENTS, arguments),
         (SLOT_SET_DESCRIPTION, description),
     ):
         _call(shell_link, slot, [c_wchar_p], value)
@@ -127,16 +139,23 @@ def make_shortcut(
 def main() -> None:
     name = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_NAME
     link = desktop_dir() / name
+    # 有 pythonw 就直接指向它（快捷方式启动彻底没有控制台黑窗）；没有才退回 start.bat
+    pyw = find_pythonw()
+    if pyw is not None:
+        target, arguments = pyw, 'main.py'
+    else:
+        target, arguments = LAUNCHER, ''
     make_shortcut(
         link,
-        target=LAUNCHER,
+        target=target,
         working_dir=PROJECT,
         icon=ICON if ICON.exists() else None,
         description="电脑控制安卓手机（PhoneMirror）",
-        show_cmd=SW_SHOWMINIMIZED,
+        show_cmd=SW_SHOWMINIMIZED if pyw is None else 1,
+        arguments=arguments,
     )
     print(f"已创建：{link}")
-    print(f"  目标：{LAUNCHER}")
+    print(f"  目标：{target} {arguments}".rstrip())
     print(f"  图标：{ICON if ICON.exists() else '（默认）'}")
 
 

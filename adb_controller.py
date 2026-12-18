@@ -959,6 +959,67 @@ class ADBController:
         safe = text.replace("%", "%25").replace(" ", "%s")
         self.shell(serial, f"input text {safe}", timeout=8)
 
+    ADB_IME = "com.android.adbkeyboard/.AdbIME"
+
+    def _ensure_adb_ime(self, serial: str) -> bool:
+        """中文注入要用开源 ADBKeyboard：没装就从 assets 安装并启用（不切默认输入法）。"""
+        try:
+            if self.ADB_IME in self.shell(serial, "ime list -s", timeout=10):
+                return True
+        except ADBError:
+            return False
+        apk = Path(__file__).resolve().parent / "assets" / "ADBKeyboard.apk"
+        if not apk.exists():
+            return False
+        try:
+            self.install_apk(serial, apk)
+            self.shell(serial, f"ime enable {self.ADB_IME}", timeout=10)
+            return self.ADB_IME in self.shell(serial, "ime list -s", timeout=10)
+        except ADBError:
+            return False
+
+    def type_text(self, serial: str, text: str) -> None:
+        """智能输入：纯 ASCII 走 input text；含中文/表情时临时切 ADBKeyboard 注入，用完切回原输入法。"""
+        if not text:
+            return
+        if all(ord(ch) < 128 for ch in text):
+            self.input_text(serial, text)
+            return
+        if not self._ensure_adb_ime(serial):
+            raise ADBError("中文输入需要 ADBKeyboard（assets/ADBKeyboard.apk 缺失或安装失败）")
+        previous = ""
+        try:
+            previous = self.shell(serial, "settings get secure default_input_method", timeout=8).strip()
+        except ADBError:
+            pass
+        try:
+            self.shell(serial, f"ime set {self.ADB_IME}", timeout=8)
+            time.sleep(0.35)
+            payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            self.shell(serial, f"am broadcast -a ADB_INPUT_B64 --es msg {payload} >/dev/null", timeout=10)
+            time.sleep(0.25)
+        finally:
+            if previous and previous != "null":
+                try:
+                    self.shell(serial, f"ime set {previous}", timeout=8)
+                except ADBError:
+                    pass
+
+    def notification_dump(self, serial: str) -> str:
+        """读取当前通知列表（含正文）。只在本机解析，不联网、不落盘。"""
+        return self.shell(serial, "dumpsys notification --noredact", timeout=25)
+
+    def push_file(self, serial: str, local_path: str | Path, remote_path: str) -> None:
+        source = Path(local_path)
+        if not source.exists():
+            raise ADBError(f"文件不存在：{source}")
+        result = self._run(
+            ["-s", serial, "push", str(source), remote_path],
+            timeout=max(self.timeout, 180),
+        )
+        if result.returncode != 0:
+            raise ADBError((result.stderr or result.stdout or "").strip() or "推送文件失败")
+
     def save_screenshot(self, serial: str, path: str | Path) -> Path:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)

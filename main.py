@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import os
+import subprocess
+import sys
 import math
 import queue
 import random
@@ -20,6 +23,22 @@ from PIL import Image, ImageTk
 
 from adb_controller import ADBController, ADBError
 from video_stream import H264Stream, StreamError
+
+try:  # 可选依赖：拖放文件到手机画面（缺了不影响其他功能，可用菜单选文件）
+    from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
+except Exception:  # pragma: no cover
+    DND_FILES = DND_TEXT = None
+    TkinterDnD = None
+
+try:
+    import lab_features
+except Exception:  # pragma: no cover
+    lab_features = None
+
+try:  # 副脑：自然语言指挥 / 盯梢 / 语音播报（缺了不影响主界面）
+    import phone_brain
+except Exception:  # pragma: no cover
+    phone_brain = None
 
 
 # 定时任务要在无人值守时跑，所以锁屏密码必须跨进程存活。落盘前用 Windows DPAPI
@@ -87,12 +106,15 @@ DEFAULT_SETTINGS: dict = {
         # 区间随机的那条多三个字段：rand / end_hour / end_minute
         "entries": [],
     },
+    # 副脑：语音播报 / 警觉（新验证码自动播报）
+    "brain_voice": True,
+    "brain_awake": True,
 }
 
 MAX_WIFI_HISTORY = 8
 
 SCHEDULE_MODES: list[tuple[str, str]] = [
-    ("workday", "工作日（周一至周五）"),
+    ("workday", "工作日（法定节假日休 · 调休补班上）"),
     ("everyday", "每天"),
     ("once", "只跑一次"),
 ]
@@ -100,6 +122,65 @@ SCHEDULE_MODES: list[tuple[str, str]] = [
 MODE_SHORT = {"workday": "工作日", "everyday": "每天", "once": "一次"}
 
 PICK_FMT = "%Y-%m-%d %H:%M"
+
+
+# ---------------------------------------------------------------- 法定节假日 / 调休（2026–2027）
+# 依据：国务院办公厅 2026 年（2025-11-04 发布）、2027 年（2026-11-05 发布）
+# 《部分节假日安排的通知》。只作用于「工作日」模式：放假日期跳过，调休补班的周末照常。
+_CN_HOLIDAY_RANGES: list[tuple[str, str]] = [
+    # 2026
+    ("2026-01-01", "2026-01-03"),  # 元旦
+    ("2026-02-15", "2026-02-23"),  # 春节
+    ("2026-04-04", "2026-04-06"),  # 清明
+    ("2026-05-01", "2026-05-05"),  # 劳动节
+    ("2026-06-19", "2026-06-21"),  # 端午
+    ("2026-09-25", "2026-09-27"),  # 中秋
+    ("2026-10-01", "2026-10-07"),  # 国庆
+    # 2027
+    ("2027-01-01", "2027-01-03"),  # 元旦
+    ("2027-02-05", "2027-02-13"),  # 春节
+    ("2027-04-03", "2027-04-05"),  # 清明
+    ("2027-05-01", "2027-05-05"),  # 劳动节
+    ("2027-06-09", "2027-06-09"),  # 端午
+    ("2027-09-15", "2027-09-15"),  # 中秋
+    ("2027-10-01", "2027-10-07"),  # 国庆
+]
+_CN_MAKEUP_DAYS: set[str] = {
+    # 2026 调休上班的周末
+    "2026-01-04", "2026-02-14", "2026-02-28", "2026-05-09", "2026-09-20", "2026-10-10",
+    # 2027 调休上班的周末
+    "2027-01-31", "2027-02-14", "2027-05-08", "2027-09-26", "2027-10-09",
+}
+
+
+def _expand_date_ranges(ranges: list[tuple[str, str]]) -> set[str]:
+    days: set[str] = set()
+    for start, end in ranges:
+        cur = datetime.strptime(start, "%Y-%m-%d")
+        stop = datetime.strptime(end, "%Y-%m-%d")
+        while cur <= stop:
+            days.add(f"{cur:%Y-%m-%d}")
+            cur += timedelta(days=1)
+    return days
+
+
+CN_HOLIDAY_OFF: set[str] = _expand_date_ranges(_CN_HOLIDAY_RANGES)
+CN_CALENDAR_YEARS = (2026, 2027)
+
+
+def is_cn_holiday(day: datetime) -> bool:
+    """这一天是不是国家法定放假日（含春节/国庆长假里的调休假期）。"""
+    return f"{day:%Y-%m-%d}" in CN_HOLIDAY_OFF
+
+
+def is_cn_workday(day: datetime) -> bool:
+    """工作日：平时周一至周五；法定假日跳过；调休补班的周末算上班。"""
+    key = f"{day:%Y-%m-%d}"
+    if key in _CN_MAKEUP_DAYS:
+        return True
+    if key in CN_HOLIDAY_OFF:
+        return False
+    return day.weekday() < 5
 
 
 def normalize_entry(raw: dict) -> dict | None:
@@ -150,6 +231,309 @@ def normalize_entry(raw: dict) -> dict | None:
     return entry
 
 
+_TRAY_WINDOWS: dict[int, "HotkeyThread"] = {}
+
+WNDPROC_TYPE = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t
+)
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC_TYPE),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", _GUID),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class HotkeyThread(threading.Thread):
+    """全局热键（老板键）+ 系统托盘：同一个 Win32 消息循环线程。
+
+    - 热键：`RegisterHotKey(None, ...)` 把 WM_HOTKEY 投到注册它的线程队列，必须自己 GetMessage；
+      触发后只往 app 的 events 塞 ("hotkey", name)，由 Tk 主线程处理，不跨线程碰控件。
+    - 托盘：建一个隐藏窗口接收托盘回调（Shell_NotifyIconW），左键/右键只塞
+      ("tray", "show" / "menu") 给 Tk；右键菜单用 tk.Menu 在 Tk 线程弹出，退出/恢复都在主线程做。
+    """
+
+    MOD_ALT = 0x0001
+    MOD_CONTROL = 0x0002
+    MOD_SHIFT = 0x0004
+    WM_HOTKEY = 0x0312
+    WM_QUIT = 0x0012
+    WM_DESTROY = 0x0002
+    WM_TRAY = 0x8001  # WM_APP + 1
+    TRAY_UID = 1
+    NIM_ADD = 0x00000000
+    NIM_DELETE = 0x00000002
+    NIF_MESSAGE = 0x00000001
+    NIF_ICON = 0x00000002
+    NIF_TIP = 0x00000004
+    WM_LBUTTONUP = 0x0202
+    WM_LBUTTONDBLCLK = 0x0203
+    WM_RBUTTONUP = 0x0205
+    WM_CONTEXTMENU = 0x007B
+
+    def __init__(self, events: queue.Queue, groups: list, stop_event: threading.Event):
+        super().__init__(daemon=True)
+        self.events = events
+        # groups: [(name, [(hotkey_id, modifiers, virtual_key, label), ...])]
+        # 同一 name 按顺序试，谁先注册成功用谁（首选键可能被别的软件占了，比如输入法/截图）
+        self.groups = groups
+        self.stop_event = stop_event
+        self._tid: int | None = None
+        self._hwnd = None
+        self._wndproc_ref = None
+        self._hIcon = None
+        self._nid: _NOTIFYICONDATAW | None = None
+        self._tray_added = False
+        self._user32 = None
+        self._shell32 = None
+        self._taskbar_created_msg = 0
+
+    # ------------------------------------------------------------ Win32 声明
+    @staticmethod
+    def _configure(user32, kernel32, shell32) -> None:
+        DWORD, UINT, BOOL, HWND = wintypes.DWORD, wintypes.UINT, wintypes.BOOL, wintypes.HWND
+        LONG_PTR, SIZE_T = ctypes.c_ssize_t, ctypes.c_size_t
+        user32.RegisterHotKey.argtypes = [HWND, ctypes.c_int, UINT, UINT]
+        user32.RegisterHotKey.restype = BOOL
+        user32.UnregisterHotKey.argtypes = [HWND, ctypes.c_int]
+        user32.UnregisterHotKey.restype = BOOL
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), HWND, UINT, UINT, UINT]
+        user32.PeekMessageW.restype = BOOL
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), HWND, UINT, UINT]
+        user32.GetMessageW.restype = ctypes.c_int
+        user32.PostThreadMessageW.argtypes = [DWORD, UINT, SIZE_T, LONG_PTR]
+        user32.PostThreadMessageW.restype = BOOL
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.PostQuitMessage.restype = None
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.CreateWindowExW.argtypes = [
+            DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            HWND, ctypes.c_void_p, wintypes.HINSTANCE, ctypes.c_void_p,
+        ]
+        user32.CreateWindowExW.restype = HWND
+        user32.DefWindowProcW.argtypes = [HWND, UINT, SIZE_T, LONG_PTR]
+        user32.DefWindowProcW.restype = LONG_PTR
+        user32.DestroyWindow.argtypes = [HWND]
+        user32.DestroyWindow.restype = BOOL
+        user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+        user32.LoadCursorW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, UINT, ctypes.c_int, ctypes.c_int, UINT]
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+        user32.LoadIconW.restype = ctypes.c_void_p
+        user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterWindowMessageW.restype = UINT
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = LONG_PTR
+        shell32.Shell_NotifyIconW.argtypes = [DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
+        shell32.Shell_NotifyIconW.restype = BOOL
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+    # ------------------------------------------------------------ 托盘
+    def _load_icon(self, user32):
+        icon_file = Path(__file__).resolve().parent / "assets" / "tray.ico"
+        icon = None
+        if icon_file.exists():
+            # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x10
+            icon = user32.LoadImageW(None, str(icon_file), 1, 0, 0, 0x0010)
+        if not icon:
+            icon = user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION 兜底
+        return icon
+
+    def _create_tray_window(self, user32, kernel32):
+        hinst = kernel32.GetModuleHandleW(None)
+        self._wndproc_ref = WNDPROC_TYPE(self._wnd_proc)
+        wc = _WNDCLASSW()
+        wc.style = 0
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.cbClsExtra = 0
+        wc.cbWndExtra = 0
+        wc.hInstance = hinst
+        wc.hIcon = 0
+        wc.hCursor = user32.LoadCursorW(None, ctypes.c_void_p(32512))  # IDC_ARROW
+        wc.hbrBackground = 0
+        wc.lpszMenuName = None
+        wc.lpszClassName = "PhoneMirrorTrayWnd"
+        user32.RegisterClassW(ctypes.byref(wc))
+        hwnd = user32.CreateWindowExW(
+            0, "PhoneMirrorTrayWnd", "PhoneMirrorTray",
+            0, 0, 0, 0, 0, None, None, hinst, None,
+        )
+        if not hwnd:
+            return None
+        self._hwnd = int(hwnd)
+        _TRAY_WINDOWS[self._hwnd] = self
+        return hwnd
+
+    def _tray_add(self) -> bool:
+        if not self._hwnd or self._shell32 is None or not self._hIcon:
+            return False
+        nid = _NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
+        nid.hWnd = self._hwnd
+        nid.uID = self.TRAY_UID
+        nid.uFlags = self.NIF_MESSAGE | self.NIF_ICON | self.NIF_TIP
+        nid.uCallbackMessage = self.WM_TRAY
+        nid.hIcon = self._hIcon
+        nid.szTip = "PhoneMirror · 右键显示主窗口 / 退出"
+        self._nid = nid
+        for _ in range(6):
+            if self._shell32.Shell_NotifyIconW(self.NIM_ADD, ctypes.byref(nid)):
+                self._tray_added = True
+                return True
+            time.sleep(0.25)
+        return False
+
+    def _tray_remove(self) -> None:
+        if self._tray_added and self._shell32 is not None and self._nid is not None:
+            try:
+                self._shell32.Shell_NotifyIconW(self.NIM_DELETE, ctypes.byref(self._nid))
+            except Exception:
+                pass
+        self._tray_added = False
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == self.WM_TRAY:
+            code = int(lparam) & 0xFFFF
+            if code in (self.WM_RBUTTONUP, self.WM_CONTEXTMENU):
+                self.events.put(("tray", "menu"))
+            elif code in (self.WM_LBUTTONUP, self.WM_LBUTTONDBLCLK):
+                self.events.put(("tray", "show"))
+            return 0
+        if self._taskbar_created_msg and msg == self._taskbar_created_msg:
+            # 资源管理器重启（Explorer 崩溃/重启）托盘会被清空，重新挂上
+            self._tray_added = False
+            self._tray_add()
+            return 0
+        if msg == self.WM_DESTROY:
+            try:
+                ctypes.windll.user32.PostQuitMessage(0)
+            except Exception:
+                pass
+            return 0
+        try:
+            return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        except Exception:
+            return 0
+
+    # ------------------------------------------------------------ 主循环
+    def run(self) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+            self._user32, self._shell32 = user32, shell32
+            self._configure(user32, kernel32, shell32)
+            msg = wintypes.MSG()
+            # 先摸一次消息队列，确保 PostThreadMessage / 热键有地方投递
+            user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+            self._tid = kernel32.GetCurrentThreadId()
+            try:
+                self._taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+            except Exception:
+                self._taskbar_created_msg = 0
+
+            # 托盘不依赖热键：哪怕热键全被占，也要有图标能恢复/退出
+            try:
+                self._hIcon = self._load_icon(user32)
+                hwnd = self._create_tray_window(user32, kernel32)
+                if hwnd and self._tray_add():
+                    self.events.put(("tray_ready", True))
+                else:
+                    self.events.put(("tray_error", "托盘图标创建失败（热键仍可用）"))
+            except Exception as exc:
+                self.events.put(("tray_error", f"托盘初始化异常：{exc}"))
+
+            mapping: dict[int, str] = {}
+            labels: dict[str, str] = {}
+            for name, choices in self.groups:
+                for hid, mods, vk, label in choices:
+                    if hid in mapping:
+                        continue
+                    if user32.RegisterHotKey(None, hid, mods, vk):
+                        mapping[hid] = name
+                        labels[name] = label
+                        break
+                else:
+                    self.events.put(("hotkey_error", name))
+            self.events.put(("hotkeys_ready", labels))
+            while not self.stop_event.is_set():
+                got = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if got <= 0:
+                    break
+                if msg.message == self.WM_HOTKEY:
+                    if msg.wParam in mapping:
+                        self.events.put(("hotkey", mapping[msg.wParam]))
+                else:
+                    # 托盘回调等窗口消息必须 Dispatch 才会进 _wnd_proc（GetMessage 只取不派发）
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            for hid in mapping:
+                user32.UnregisterHotKey(None, hid)
+            self._tray_remove()
+            if self._hwnd:
+                _TRAY_WINDOWS.pop(self._hwnd, None)
+                try:
+                    user32.DestroyWindow(self._hwnd)
+                except Exception:
+                    pass
+                self._hwnd = None
+        except Exception as exc:  # 热键/托盘不可用不该影响主功能
+            self.events.put(("hotkey_error", f"热键线程异常：{exc}"))
+
+    def stop(self) -> None:
+        """让阻塞在 GetMessage 的线程退出（PostThreadMessage 投 WM_QUIT）。"""
+        tid = self._tid
+        if not tid or not sys.platform.startswith("win"):
+            return
+        try:
+            ctypes.windll.user32.PostThreadMessageW(tid, self.WM_QUIT, 0, 0)
+        except Exception:
+            pass
+
+
 class CaptureThread(threading.Thread):
     """Device supervisor: picks a live video stream or stills, guards the link.
 
@@ -183,10 +567,21 @@ class CaptureThread(threading.Thread):
         self._interrupted = False
         # 一键流程解锁成功后用它把锁屏轮询立刻叫醒，省掉 2 秒等待 + 一次 dumpsys
         self._resume = threading.Event()
+        # 老板键隐身：暂停取流（视频会话断开、不再抓截图），恢复后自动接着推
+        self._paused = threading.Event()
 
     def resume_now(self) -> None:
         """一键流程解锁成功后调用：立刻跳出锁屏轮询、重开视频流。"""
         self._resume.set()
+
+    def pause(self) -> None:
+        """隐身期间彻底停止取流，不在后台空耗带宽与电量。"""
+        self._paused.set()
+        self.interrupt()
+
+    def unpause(self) -> None:
+        self._paused.clear()
+        self._interrupted = False
 
     def interrupt(self) -> None:
         """Break the current video session so the loop re-reads the mode."""
@@ -230,8 +625,10 @@ class CaptureThread(threading.Thread):
         try:
             stream.start()
             for arr in stream.frames():
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or self._paused.is_set():
                     reason[0] = "stopped"
+                    if self._paused.is_set():
+                        self._interrupted = True
                     break
                 self.frame_sink(arr, stream.width, stream.height)
         except StreamError as exc:
@@ -263,6 +660,10 @@ class CaptureThread(threading.Thread):
         lock_paused = False
         link_down = False
         while not self.stop_event.is_set():
+            if self._paused.is_set():
+                # 公司里老板键一按：连视频流都不留，只等下一条指令
+                self.stop_event.wait(0.12)
+                continue
             serial = self.serial_getter()
             if not serial:
                 self.stop_event.wait(0.2)
@@ -706,7 +1107,7 @@ class ScheduleDialog(tk.Toplevel):
         ttk.Combobox(
             edit2,
             textvariable=self.mode_var,
-            width=18,
+            width=30,
             state="readonly",
             values=[label for _key, label in SCHEDULE_MODES],
         ).pack(side="left", padx=(4, 8))
@@ -727,6 +1128,20 @@ class ScheduleDialog(tk.Toplevel):
             style="Hint.TLabel",
             justify="left",
         ).pack(anchor="w", pady=(10, 0))
+        ttk.Label(
+            pad,
+            text="工作日按国家法定节假日安排：法定节假日跳过，调休补班的周末照常执行\n"
+                 "（已内置 2026–2027 年国务院办公厅放假安排，之后年份按周一至周五判断）。",
+            style="Hint.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
+        ttk.Label(
+            pad,
+            text="勾上「区间随机」后，「时间 ~ 到」就是一个窗口：程序在里面随机挑一分钟执行，\n"
+                 "每天挑的点都不一样。窗口里没跑成的话，超出 5 分钟后不再补。",
+            style="Hint.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
         ttk.Label(
             pad,
             text="提示：锁屏密码 / 图案点序用的是主界面上填的那一份。",
@@ -802,6 +1217,8 @@ class ScheduleDialog(tk.Toplevel):
                 f" · 区间 {int(random_entry['hour']):02d}:{int(random_entry['minute']):02d}"
                 f"~{int(random_entry['end_hour']):02d}:{int(random_entry['end_minute']):02d}"
             )
+        if is_cn_holiday(now) and any(e.get("mode") == "workday" for e in self.entries):
+            tail += " · 今日节假日跳过"
         self.next_var.set(f"下次 {nxt:%m-%d %H:%M}（{'一二三四五六日'[nxt.weekday()]}）{tail}")
 
     def _read_spin(self) -> tuple[int, int] | None:
@@ -906,6 +1323,10 @@ class PhoneMirrorApp:
         ("del", "0", "ok"),
     ]
     PAD_LABELS = {"del": "删除", "ok": "确定"}
+    # 迷你悬浮窗：初始/最小尺寸、顶部拖动条高度
+    MINI_W, MINI_H = 176, 372
+    MINI_BAR_H = 20
+    MINI_MIN_W, MINI_MIN_H = 120, 220
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -965,7 +1386,38 @@ class PhoneMirrorApp:
         self.inject_denied = False
         self.inject_hint: ttk.Label | None = None
 
+        # 老板键（Ctrl+Alt+Q）与迷你悬浮窗（Ctrl+Alt+M）：上班摸鱼两件套
+        # 标签先放首选键，热键线程注册成功后会按实际生效的那组刷新（首选被占用会自动换）
+        self._hotkey_labels = {"boss": "Ctrl+Alt+Q", "mini": "Ctrl+Alt+M", "brain": "Ctrl+Alt+J"}
+        self.boss_hidden = False
+        self._hidden_dialogs: list[tk.Toplevel] = []
+        self._mini_was_open = False
+        self.mini_win: tk.Toplevel | None = None
+        self.mini_label: tk.Label | None = None
+        self.mini_active = False
+        self._mini_photo: ImageTk.PhotoImage | None = None
+        self._mini_moved = False
+        self._mini_press_xy = (0, 0)
+        self._mini_origin = (0, 0)
+        # 迷你窗：位置/大小（改大小后按这个渲染，不依赖 winfo 何时刷新）
+        self._mini_x = self._mini_y = 0
+        self._mini_w, self._mini_h = self.MINI_W, self.MINI_H
+        self._mini_grip: tk.Label | None = None
+        self._mini_img_map: tuple[float, int, int, int, int] | None = None
+        self._mini_resizing = ""
+        self._mini_resize_start = (0, 0, 0, 0)
+        self._mini_touch: tuple[int, int, int, int] | None = None
+        self.hotkey_thread: HotkeyThread | None = None
+        self._tray_menu_win: tk.Toplevel | None = None
+        self.autopilot_dlg = None
+        self.notif_sprite = None
+        self.brain_window = None
+        self.brain_engine = None
+
         self._build_ui()
+        if lab_features is not None:
+            self.notif_sprite = lab_features.NotificationSprite(self, self.root)
+        self._start_hotkeys()
         self._start_capture_thread()
         self.root.after(40, self._poll_events)
         self.root.after(16, self._pump_frame)
@@ -1003,6 +1455,27 @@ class PhoneMirrorApp:
         self.disconnect_btn.pack(side="left", padx=(6, 0))
         self.wireless_btn = ttk.Button(top, text="无线…", command=self.open_wireless_dialog)
         self.wireless_btn.pack(side="left", padx=(6, 0))
+
+        # 黑科技菜单：① 代驾 ③ 停格镜 ⑤ 义眼 ⑥ 招魂（② 传送门 = 直接往画面上拖文件）
+        self.lab_btn = ttk.Menubutton(top, text="黑科技 ▾")
+        self.lab_menu = tk.Menu(self.lab_btn, tearoff=0)
+        self.lab_menu.add_command(label="① AI 代驾（指令代驾）…", command=self.open_autopilot)
+        self.lab_menu.add_command(label="③ 时空停格镜（冻结画面）", command=self.open_freeze_lens)
+        self.lab_menu.add_command(label="⑤ 手机义眼（当扫描仪）…", command=self.open_scanner)
+        self.lab_menu.add_separator()
+        self.lab_menu.add_command(label="② 传送门：选文件传到手机…", command=self._portal_pick_files)
+        self.lab_menu.add_command(label="② 传送门：取回手机当前画面", command=self._portal_pull_screenshot)
+        self.lab_menu.add_separator()
+        self.sprite_var = tk.BooleanVar(value=False)
+        self.lab_menu.add_checkbutton(
+            label="⑥ 招魂（通知精灵）", variable=self.sprite_var, command=self._toggle_sprite
+        )
+        self.lab_btn.configure(menu=self.lab_menu)
+        self.lab_btn.pack(side="left", padx=(6, 0))
+
+        # 副脑：整个系统的「贾维斯」入口（Ctrl+Alt+J 也能呼出）
+        self.brain_btn = ttk.Button(top, text="✦ 副脑", command=self.open_brain)
+        self.brain_btn.pack(side="left", padx=(6, 0))
 
         self.status_var = tk.StringVar(value=f"ADB 就绪 | {self.controller.version.splitlines()[0]}")
         ttk.Label(self.root, textvariable=self.status_var, style="Status.TLabel", padding=(10, 4)).pack(fill="x")
@@ -1111,6 +1584,20 @@ class PhoneMirrorApp:
         self.schedule_btn.pack(fill="x", pady=(0, 4))
         self._refresh_schedule_btn()
 
+        # 老板键 + 迷你悬浮：按钮给鼠标党，全局热键给「手还在键盘上」的时候
+        nav_row = ttk.Frame(tools)
+        nav_row.pack(fill="x", pady=(0, 2))
+        ttk.Button(nav_row, text="老板键隐身", command=self.toggle_boss).pack(
+            side="left", fill="x", expand=True
+        )
+        ttk.Button(nav_row, text="迷你悬浮", command=self.toggle_mini).pack(
+            side="left", fill="x", expand=True, padx=(6, 0)
+        )
+        self.hotkey_var = tk.StringVar(value=self._hotkey_hint_text())
+        ttk.Label(tools, textvariable=self.hotkey_var, style="Hint.TLabel").pack(
+            anchor="w", pady=(0, 4)
+        )
+
         self.unlock_btn = ttk.Button(
             tools, text="唤出解锁键盘", command=self.wake_lock_screen
         )
@@ -1149,6 +1636,257 @@ class PhoneMirrorApp:
         log_frame.pack(fill="x", padx=10, pady=(6, 10))
         self.log_text = tk.Text(log_frame, height=4, wrap="word", state="disabled", font=("Consolas", 9))
         self.log_text.pack(fill="both", expand=True)
+        self._init_portal_dnd()
+
+    # ------------------------------------------------------------------ 黑科技入口
+    def _init_portal_dnd(self) -> None:
+        """注册拖放目标：文件/文字直接拖进手机画面 = 传送门。缺 tkinterdnd2 时静默跳过。"""
+        if DND_FILES is None:
+            return
+        try:
+            self.canvas.drop_target_register(DND_FILES, DND_TEXT)
+            self.canvas.dnd_bind("<<Drop>>", self._on_portal_drop)
+            self._portal_dnd_ready = True
+        except Exception as exc:
+            self._portal_dnd_ready = False
+            self._log(f"传送门拖放未启用（{exc}）；仍可用菜单「传送门：选文件传到手机…」")
+
+    def _on_portal_drop(self, event):
+        raw = getattr(event, "data", "") or ""
+        files: list[Path] = []
+        text = raw.strip()
+        candidates: list[str] = []
+        if text.startswith("{"):
+            # tkdnd 对带空格/多文件的路径用 {path} {path} 包装；别让 backslash 被 Tcl 转义
+            try:
+                candidates = list(self.root.tk.splitlist(text))
+            except Exception:
+                candidates = []
+        elif text:
+            candidates = [text]
+        found = [Path(c) for c in candidates if c and Path(c).exists()]
+        if not found and text and not text.startswith("{"):
+            # 没被大括号包住的多个路径（空格分隔）
+            for token in text.split():
+                try:
+                    if Path(token).exists():
+                        found.append(Path(token))
+                except (OSError, ValueError):
+                    continue
+        files = found
+        if files:
+            self._portal_push_files(files)
+        elif text:
+            self._portal_send_text(text)
+        return getattr(event, "action", "copy")
+
+    def _portal_pick_files(self) -> None:
+        paths = filedialog.askopenfilenames(parent=self.root, title="传送门：选择要传到手机的文件")
+        if paths:
+            self._portal_push_files([Path(p) for p in paths])
+
+    def _portal_push_files(self, files: list[Path]) -> None:
+        if not self.serial:
+            self._set_status("传送门：请先连接手机", error=True)
+            return
+        self._portal_ripple()
+        self._set_status(f"传送门：正在把 {len(files)} 个文件送到手机 Download…")
+        controller, serial = self.controller, self.serial
+
+        def work():
+            ok, fail = [], []
+            for path in files:
+                name = path.name
+                try:
+                    controller.push_file(serial, path, f"/sdcard/Download/{name}")
+                    ok.append(name)
+                except Exception as exc:
+                    fail.append(f"{name}（{exc}）")
+            if ok and len(ok) == 1:
+                message = f"传送门：已送到手机 Download/{ok[0]}"
+            elif ok:
+                message = f"传送门：已送 {len(ok)} 个文件到手机 Download/"
+            else:
+                message = ""
+            if fail:
+                message = (message + "；" if message else "传送门失败：") + "未送达：" + "、".join(fail[:2])
+            self.events.put(("portal_result", (message, bool(ok))))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _portal_send_text(self, text: str) -> None:
+        if not self.serial:
+            self._set_status("传送门：请先连接手机", error=True)
+            return
+        if len(text) > 4000:
+            text = text[:4000]
+        self._portal_ripple()
+        self._set_status(f"传送门：正在把 {len(text)} 个字符送进手机输入框…")
+        controller, serial = self.controller, self.serial
+
+        def work():
+            try:
+                controller.type_text(serial, text)
+                self.events.put(("portal_result", (f"传送门：文字已送进手机当前输入框（{len(text)} 字）", True)))
+            except Exception as exc:
+                self.events.put(("portal_result", (f"传送门失败：{exc}", False)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _portal_pull_screenshot(self) -> None:
+        if not self.serial:
+            self._set_status("传送门：请先连接手机", error=True)
+            return
+        self._portal_ripple()
+        self._set_status("传送门：正在取回手机当前画面…")
+        controller, serial = self.controller, self.serial
+
+        def work():
+            try:
+                image = controller.screenshot(serial)
+                desktop = Path.home() / "Desktop"
+                base = desktop if desktop.exists() else Path.home()
+                folder = base / "PhoneMirror传送门"
+                folder.mkdir(parents=True, exist_ok=True)
+                out = folder / f"手机画面_{datetime.now():%Y%m%d_%H%M%S}.png"
+                image.save(out, "PNG")
+                self.events.put(("portal_result", (f"传送门：已取回手机画面 → {out}", True)))
+            except Exception as exc:
+                self.events.put(("portal_result", (f"传送门失败：{exc}", False)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _portal_ripple(self) -> None:
+        """传送门动画：画面中心扩散三圈青色涟漪（主窗可见时）。"""
+        try:
+            if not self.root.winfo_viewable() or not self.canvas.winfo_ismapped():
+                return
+            width = max(self.canvas.winfo_width(), 1)
+            height = max(self.canvas.winfo_height(), 1)
+            cx, cy = width // 2, height // 2
+            tag = f"portal_{time.time_ns()}"
+            max_r = int(min(width, height) * 0.28)
+            for index in range(3):
+                r = 24 + index * 18
+                self.canvas.create_oval(
+                    cx - r, cy - r, cx + r, cy + r, outline="#22d3ee", width=2, tags=tag
+                )
+            steps = 8
+
+            def step(n=0):
+                try:
+                    self.canvas.delete(tag)
+                    if n >= steps:
+                        return
+                    rr = 24 + int(max_r * (n + 1) / steps)
+                    color = "#67e8f9" if n < 4 else "#a78bfa"
+                    for index in range(3):
+                        r = rr - index * 16
+                        if r > 6:
+                            self.canvas.create_oval(
+                                cx - r, cy - r, cx + r, cy + r,
+                                outline=color, width=2 if n < 4 else 1, tags=tag,
+                            )
+                    self.root.after(55, lambda: step(n + 1))
+                except tk.TclError:
+                    pass
+
+            step(0)
+        except tk.TclError:
+            pass
+
+    def _toggle_sprite(self) -> None:
+        if self.notif_sprite is None:
+            self._set_status("招魂模块不可用", error=True)
+            self.sprite_var.set(False)
+            return
+        if self.sprite_var.get():
+            self.notif_sprite.enable()
+        else:
+            self.notif_sprite.disable()
+
+    def open_brain(self) -> None:
+        """呼出/收起 PhoneMind 副脑指挥中心（Ctrl+Alt+J / 顶栏 ✦ 副脑 / 托盘菜单）。"""
+        if phone_brain is None:
+            self._set_status("副脑模块不可用（phone_brain.py 缺失）", error=True)
+            return
+        if self.brain_window is not None:
+            try:
+                if self.brain_window.winfo_exists():
+                    if self.brain_window.state() == "normal":
+                        self.brain_window.show_window()
+                    else:
+                        self.brain_window.show_window()
+                    return
+            except tk.TclError:
+                pass
+        if not self.serial:
+            self._log("副脑：还没连上手机，先打开着；连上后就能使唤它。")
+        self.brain_engine = phone_brain.BrainEngine(self)
+        self.brain_window = phone_brain.BrainWindow(self, self.brain_engine)
+
+    def open_autopilot(self) -> None:
+        if lab_features is None:
+            self._set_status("AI 代驾模块不可用", error=True)
+            return
+        if not self.serial:
+            self._set_status("请先连接手机再开 AI 代驾", error=True)
+            return
+        if self.locked:
+            self._set_status("手机锁屏中：先解锁（或点一键解锁 + 打开钉钉）再开代驾", error=True)
+            return
+        if self.autopilot_dlg is not None and self.autopilot_dlg.winfo_exists():
+            self.autopilot_dlg.lift()
+            self.autopilot_dlg.focus_force()
+            return
+        self.autopilot_dlg = lab_features.AutopilotDialog(self)
+
+    def open_freeze_lens(self) -> None:
+        if lab_features is None:
+            self._set_status("时空停格镜模块不可用", error=True)
+            return
+        if self.phone_image is None:
+            self._set_status("还没有手机画面：等投屏出现后再开时空停格镜", error=True)
+            return
+        lab_features.FreezeLensDialog(self, self.phone_image.copy())
+
+    def open_scanner(self) -> None:
+        if lab_features is None:
+            self._set_status("手机义眼模块不可用", error=True)
+            return
+        if not self.serial:
+            self._set_status("请先连接手机再开手机义眼", error=True)
+            return
+        lab_features.ScannerDialog(self)
+
+    def _on_emergency_stop(self) -> None:
+        dlg = self.autopilot_dlg
+        stopped = False
+        if dlg is not None and dlg.winfo_exists():
+            stopped = dlg.emergency_stop("热键接管")
+        if not stopped:
+            self._log("已接管：当前没有正在执行的代驾任务")
+
+    def _agent_point(self, x: int, y: int) -> None:
+        """代驾点击标记：在投屏画面上闪一个圈（主窗不可见就跳过）。"""
+        try:
+            if not self.phone_image or self.locked or self.link_down:
+                return
+            if not self.root.winfo_viewable():
+                return
+            ref_w, ref_h = self.frame_size if self.frame_size[0] else self.phone_image.size
+            ratio_x = self.phone_size[0] / ref_w if ref_w else 1.0
+            ratio_y = self.phone_size[1] / ref_h if ref_h else 1.0
+            ox, oy = self.image_offset
+            cx = ox + (x / max(ratio_x, 1e-6)) * self.display_scale
+            cy = oy + (y / max(ratio_y, 1e-6)) * self.display_scale
+            tag = f"agent_{time.time_ns()}"
+            for radius, width in ((11, 4), (28, 2)):
+                self.canvas.create_oval(cx - radius, cy - radius, cx + radius, cy + radius, outline="#22d3ee", width=width, tags=tag)
+            self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill="#f0abfc", outline="", tags=tag)
+            self.root.after(900, lambda: self.canvas.delete(tag))
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ 设置持久化
     def _load_settings(self) -> dict:
@@ -1261,7 +1999,8 @@ class PhoneMirrorApp:
     @staticmethod
     def _entry_allows_day(entry: dict, day: datetime) -> bool:
         if entry.get("mode") == "workday":
-            return day.weekday() < 5
+            # 按国家法定节假日/调休走：春节等长假跳过，调休补班的周末照常执行
+            return is_cn_workday(day)
         return True
 
     @staticmethod
@@ -1306,15 +2045,20 @@ class PhoneMirrorApp:
         if entry.get("mode") == "once" and entry.get("last_run"):
             return None
         now = now or datetime.now()
-        for offset in range(0, 8):
+        # 得能跨过春节 9 天连休 + 周末：只看 8 天会在长假第一天误报「已跑完」
+        for offset in range(0, 32):
             day = now + timedelta(days=offset)
             if not self._entry_allows_day(entry, day):
                 continue
             start, end = self._entry_window(entry, day)
             if entry.get("rand"):
-                # 只要窗口还没过完，今天这一趟就还可能在等（电脑刚从睡眠醒来也算）
+                # 只要窗口还没过完，今天这一趟就还可能在等（电脑刚从睡眠醒来也算）。
+                # 但今天已经跑过的那次不能再当成"下一次"——否则跑完后整段窗口内
+                # 界面都会停在已经过去的时刻（比如 09:24 还写着「最近 08:26」）。
                 if now <= end:
-                    return self._entry_pick(entry, day)
+                    key = f"{day:%Y-%m-%d} 随机 {start:%H:%M}-{end:%H:%M}"
+                    if entry.get("last_run") != key:
+                        return self._entry_pick(entry, day)
                 continue
             if start > now:
                 return start
@@ -1330,6 +2074,17 @@ class PhoneMirrorApp:
         ]
         return min(candidates) if candidates else None
 
+    @staticmethod
+    def _when_label(when: datetime, now: datetime | None = None) -> str:
+        """下一次执行的显示：不是今天就带上日期，别让「08:26」看着像今天已经过了。"""
+        now = now or datetime.now()
+        days = (when.date() - now.date()).days
+        if days == 0:
+            return f"{when:%H:%M}"
+        if days == 1:
+            return f"明天 {when:%H:%M}"
+        return f"{when:%m-%d} {when:%H:%M}"
+
     def _schedule_summary(self, cfg: dict | None = None) -> str:
         cfg = cfg or self._schedule_cfg()
         entries = cfg.get("entries") or []
@@ -1338,13 +2093,21 @@ class PhoneMirrorApp:
         nearest = self._next_schedule_run(cfg)
         if nearest is None:
             return "已跑完"
+        when_next = self._when_label(nearest)
+        # 今天正赶上法定假日：说清楚工作日条目是被跳过了，而不是程序没跑
+        holiday_note = (
+            " · 今日节假日跳过"
+            if is_cn_holiday(datetime.now())
+            and any(e.get("mode") == "workday" for e in entries)
+            else ""
+        )
         if len(entries) == 1:
             entry = entries[0]
             when = f"{int(entry['hour']):02d}:{int(entry['minute']):02d}"
             if entry.get("rand"):
                 when += f"~{int(entry['end_hour']):02d}:{int(entry['end_minute']):02d}"
-            return f"{MODE_SHORT.get(entry.get('mode'), '')} {when}{' 随机' if entry.get('rand') else ''}"
-        return f"{len(entries)} 个时间·最近 {nearest:%H:%M}"
+            return f"{when_next} {MODE_SHORT.get(entry.get('mode'), '')} {when}{' 随机' if entry.get('rand') else ''}{holiday_note}"
+        return f"{len(entries)} 个时间·最近 {when_next}{holiday_note}"
 
     def _refresh_schedule_btn(self) -> None:
         btn = getattr(self, "schedule_btn", None)
@@ -1352,9 +2115,13 @@ class PhoneMirrorApp:
             return
         cfg = self._schedule_cfg()
         if not cfg.get("enabled"):
-            btn.configure(text="定时自动执行…")
+            text = "定时自动执行…"
+        else:
+            text = f"定时：{self._schedule_summary(cfg)}"
+        if getattr(self, "_sched_btn_text", None) == text:
             return
-        btn.configure(text=f"定时：{self._schedule_summary(cfg)}")
+        self._sched_btn_text = text
+        btn.configure(text=text)
 
     def open_schedule_dialog(self) -> None:
         ScheduleDialog(self)
@@ -1362,7 +2129,10 @@ class PhoneMirrorApp:
     def _schedule_tick(self) -> None:
         try:
             self._check_schedule()
-        except Exception as exc:  # 定时器不能把界面带崩
+            # 时间在走：跨过下一次的点、或进入第二天，按钮上的「最近 xx:xx」得跟着变，
+            # 不能只在触发那一刻算一次然后一直挂着过期的字。
+            self._refresh_schedule_btn()
+        except Exception as exc:
             self._log(f"定时检查异常：{exc}")
         finally:
             if not self.stop_event.is_set():
@@ -1502,7 +2272,11 @@ class PhoneMirrorApp:
             self.fps = self.fps * 0.8 + instant * 0.2 if self.fps else instant
         self.last_frame_time = now
         self.fps_var.set(f"FPS: {self.fps:.1f}")
-        self._render_frame()
+        if self.mini_active and self.mini_win is not None:
+            # 主窗收起来了：只画迷你窗，省掉大画布的缩放和拷贝
+            self._render_mini()
+        else:
+            self._render_frame()
         self._clear_error()
 
     def _toggle_stream_mode(self) -> None:
@@ -1515,6 +2289,615 @@ class PhoneMirrorApp:
         self._log("已切换为流畅投屏（H.264 视频流）" if enabled else "已切换为截图模式（兼容）")
         if self.capture_thread:
             self.capture_thread.interrupt()
+
+    # ---------------------------------------------------- 老板键 / 迷你悬浮窗
+    def _hotkey_hint_text(self) -> str:
+        return (
+            f"热键 {self._hotkey_labels.get('boss', '--')} 隐身 · "
+            f"{self._hotkey_labels.get('mini', '--')} 迷你 · "
+            f"{self._hotkey_labels.get('brain', '--')} 副脑"
+        )
+
+    def _start_hotkeys(self) -> None:
+        if not sys.platform.startswith("win"):
+            return
+        ctrl_alt = HotkeyThread.MOD_CONTROL | HotkeyThread.MOD_ALT
+        ctrl_shift = HotkeyThread.MOD_CONTROL | HotkeyThread.MOD_SHIFT
+        # 同组按顺序试；Ctrl+Alt+Q 在不少办公机上已被输入法/词典占用，自动降级到 Ctrl+Shift+Q
+        groups = [
+            (
+                "boss",
+                [
+                    (1, ctrl_alt, 0x51, "Ctrl+Alt+Q"),
+                    (2, ctrl_shift, 0x51, "Ctrl+Shift+Q"),
+                    (3, ctrl_alt, 0x58, "Ctrl+Alt+X"),
+                    (4, ctrl_alt, 0x48, "Ctrl+Alt+H"),
+                ],
+            ),
+            (
+                "mini",
+                [
+                    (5, ctrl_alt, 0x4D, "Ctrl+Alt+M"),
+                    (6, ctrl_shift, 0x4D, "Ctrl+Shift+M"),
+                ],
+            ),
+            # 代驾紧急接管：任何窗口按了都立刻停下，后续步骤不再执行
+            (
+                "stop",
+                [
+                    (7, ctrl_alt, 0x53, "Ctrl+Alt+S"),
+                    (8, ctrl_shift, 0x53, "Ctrl+Shift+S"),
+                ],
+            ),
+            # 副脑指挥中心：随时呼出/收起（主窗隐身或迷你时也能按）
+            (
+                "brain",
+                [
+                    (9, ctrl_alt, 0x4A, "Ctrl+Alt+J"),
+                    (10, ctrl_shift, 0x4A, "Ctrl+Shift+J"),
+                ],
+            ),
+        ]
+        self.hotkey_thread = HotkeyThread(self.events, groups, self.stop_event)
+        self.hotkey_thread.start()
+
+    def _set_capture_paused(self, paused: bool) -> None:
+        thread = self.capture_thread
+        if thread is None:
+            return
+        if paused:
+            thread.pause()
+        else:
+            thread.unpause()
+
+    def _hide_dialogs(self) -> None:
+        self._hidden_dialogs = []
+        for win in list(self.root.winfo_children()):
+            if not isinstance(win, tk.Toplevel) or win is self.mini_win:
+                continue
+            try:
+                if win.winfo_exists() and win.state() != "withdrawn":
+                    win.withdraw()
+                    self._hidden_dialogs.append(win)
+            except tk.TclError:
+                pass
+
+    def _restore_dialogs(self) -> None:
+        for win in self._hidden_dialogs:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+            except tk.TclError:
+                pass
+        self._hidden_dialogs = []
+
+    # ---------- 托盘右键小菜单（自绘 Toplevel；主窗/迷你窗都收起时也能显示）
+    def _show_tray_menu(self, entries=None, x=None, y=None) -> None:
+        """弹出小菜单。默认是托盘右键菜单（贴右下角）；迷你窗右键时传入 entries 与鼠标坐标。"""
+        self._close_tray_menu()
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        top.configure(bg="#c9d1d9")
+        frame = tk.Frame(top, bg="#ffffff")
+        frame.pack(fill="both", expand=True, padx=1, pady=1)
+        if entries is None:
+            entries = [
+                ("显示主窗口", self.show_main_window),
+                ("副脑指挥中心", self.open_brain),
+                ("迷你悬浮", self._enter_mini_from_tray),
+                None,
+                ("退出 PhoneMirror", self._on_close),
+            ]
+        for entry in entries:
+            if entry is None:
+                tk.Frame(frame, bg="#e5e7eb", height=1).pack(fill="x", padx=8, pady=4)
+                continue
+            text, command = entry
+            item = tk.Label(
+                frame, text=text, bg="#ffffff", fg="#1f2328",
+                font=("Microsoft YaHei UI", 9), anchor="w",
+                padx=16, pady=6, width=18, cursor="hand2",
+            )
+            item.pack(fill="x")
+            item.bind("<Enter>", lambda _e, w=item: w.configure(bg="#e8f3ff"))
+            item.bind("<Leave>", lambda _e, w=item: w.configure(bg="#ffffff"))
+            item.bind("<Button-1>", lambda _e, c=command: self._run_tray_menu(c))
+        top.update_idletasks()
+        width = max(top.winfo_reqwidth(), 150)
+        height = max(top.winfo_reqheight(), 90)
+        screen_w = top.winfo_screenwidth()
+        screen_h = top.winfo_screenheight()
+        if x is None or y is None:
+            x = max(0, screen_w - width - 16)
+            y = max(0, screen_h - height - 56)
+        else:
+            x = max(0, min(int(x), max(0, screen_w - width - 8)))
+            y = max(0, min(int(y), max(0, screen_h - height - 8)))
+        top.geometry(f"{width}x{height}+{x}+{y}")
+        top.deiconify()
+        top.lift()
+        try:
+            top.focus_force()
+        except tk.TclError:
+            pass
+        top.bind("<Escape>", lambda _e: self._close_tray_menu())
+        top.bind("<FocusOut>", self._on_tray_menu_focus_out)
+        self._tray_menu_win = top
+        top.after(90, self._tray_menu_watch)
+
+    def _on_tray_menu_focus_out(self, _event: tk.Event) -> None:
+        top = self._tray_menu_win
+        if top is not None and top.winfo_exists():
+            # 延迟一点：点菜单项时也可能先触发 FocusOut
+            top.after(120, self._close_tray_menu_if_outside)
+
+    def _tray_menu_inside(self, top: tk.Toplevel) -> bool:
+        try:
+            px, py = self.root.winfo_pointerxy()
+            mx, my = top.winfo_rootx(), top.winfo_rooty()
+            return mx <= px < mx + top.winfo_width() and my <= py < my + top.winfo_height()
+        except tk.TclError:
+            return True
+
+    def _close_tray_menu_if_outside(self) -> None:
+        top = self._tray_menu_win
+        if top is None or not top.winfo_exists():
+            return
+        if not self._tray_menu_inside(top):
+            self._close_tray_menu()
+
+    def _tray_menu_watch(self) -> None:
+        """窗口收起时 FocusOut 不一定来：轮询鼠标，点到菜单外就收起。"""
+        top = self._tray_menu_win
+        if top is None or not top.winfo_exists():
+            return
+        try:
+            pressed = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+            if pressed and not self._tray_menu_inside(top):
+                self._close_tray_menu()
+                return
+            top.after(80, self._tray_menu_watch)
+        except tk.TclError:
+            return
+
+    def _run_tray_menu(self, command) -> None:
+        self._close_tray_menu()
+        if command is not None:
+            command()
+
+    def _close_tray_menu(self) -> None:
+        top, self._tray_menu_win = self._tray_menu_win, None
+        if top is not None:
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+
+    def show_main_window(self) -> None:
+        """托盘「显示主窗口」/ 左键点托盘：不管在隐身还是迷你态，都回到主界面并拉到最前。"""
+        self._close_tray_menu()
+        self.boss_hidden = False
+        self._mini_was_open = False
+        self._set_capture_paused(False)
+        if self.mini_active or (self.mini_win is not None and self.mini_win.winfo_exists()):
+            self._exit_mini()
+        else:
+            self.root.deiconify()
+            self._restore_dialogs()
+            self.root.lift()
+            self.root.update_idletasks()
+            self._render_frame()
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(180, self._drop_topmost)
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _enter_mini_from_tray(self) -> None:
+        if self.boss_hidden:
+            self.show_main_window()
+        if self.mini_active and self.mini_win is not None:
+            try:
+                self.mini_win.lift()
+            except tk.TclError:
+                pass
+            return
+        self._enter_mini()
+
+    def toggle_boss(self) -> None:
+        if self.boss_hidden:
+            self._show_from_boss()
+        else:
+            self._enter_boss()
+
+    def _enter_boss(self) -> None:
+        """老板键隐身：主窗、对话框、迷你窗全收，同时停掉取流，不留后台流量。"""
+        if self.boss_hidden:
+            return
+        self._hide_dialogs()
+        self._mini_was_open = bool(self.mini_active and self.mini_win is not None)
+        if self._mini_was_open and self.mini_win is not None:
+            try:
+                self.mini_win.withdraw()
+            except tk.TclError:
+                pass
+        self.boss_hidden = True
+        self._set_capture_paused(True)
+        with self._frame_lock:
+            self._pending_frame = None
+        self.root.withdraw()
+
+    def _show_from_boss(self) -> None:
+        if not self.boss_hidden:
+            return
+        self.boss_hidden = False
+        self._set_capture_paused(False)
+        self._restore_dialogs()
+        if self._mini_was_open and self.mini_active and self.mini_win is not None:
+            try:
+                self.mini_win.deiconify()
+                self.mini_win.attributes("-topmost", True)
+                self.mini_win.lift()
+            except tk.TclError:
+                pass
+            self._mini_was_open = False
+            self._render_mini()
+            return
+        self._mini_was_open = False
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(180, self._drop_topmost)
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        self._render_frame()
+
+    def _drop_topmost(self) -> None:
+        try:
+            self.root.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    def toggle_mini(self) -> None:
+        if self.boss_hidden:
+            self._show_from_boss()
+            return
+        if self.mini_win is not None and self.mini_win.winfo_exists():
+            self._exit_mini()
+        else:
+            self._enter_mini()
+
+    def _enter_mini(self) -> None:
+        if self.mini_win is not None and self.mini_win.winfo_exists():
+            return
+        self._hide_dialogs()
+        self._close_tray_menu()
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.overrideredirect(True)
+        top.attributes("-topmost", True)
+        try:
+            top.attributes("-alpha", 0.78)
+        except tk.TclError:
+            pass
+        top.configure(bg="#2a3644")
+        width, height = self.MINI_W, self.MINI_H
+        screen_w = top.winfo_screenwidth()
+        x = max(0, screen_w - width - 22)
+        y = 84
+        self._mini_x, self._mini_y, self._mini_w, self._mini_h = x, y, width, height
+        top.geometry(f"{width}x{height}+{x}+{y}")
+
+        outer = tk.Frame(top, bg="#2a3644")
+        outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+        # 顶部窄条：左边拖动移动窗口，右边 ⤢ 回主窗口
+        bar = tk.Frame(outer, bg="#1b2533", height=self.MINI_BAR_H)
+        bar.pack(fill="x", side="top")
+        bar.pack_propagate(False)
+        handle = tk.Label(
+            bar, text="⠿ PhoneMirror", bg="#1b2533", fg="#8fa3b8",
+            font=("Microsoft YaHei UI", 8), anchor="w", padx=6, cursor="fleur",
+        )
+        handle.pack(side="left", fill="y")
+        zoom = tk.Label(
+            bar, text="⤢", bg="#1b2533", fg="#9fd6ff",
+            font=("Microsoft YaHei UI", 10), padx=6, cursor="hand2",
+        )
+        zoom.pack(side="right", fill="y")
+        zoom.bind("<Button-1>", lambda _e: self._exit_mini())
+        for widget in (bar, handle, zoom):
+            widget.bind("<Button-3>", self._mini_menu)
+        for widget in (bar, handle):
+            widget.bind("<ButtonPress-1>", self._mini_move_press)
+            widget.bind("<B1-Motion>", self._mini_move_drag)
+            widget.bind("<Enter>", lambda _e: self._mini_alpha(1.0))
+            widget.bind("<Leave>", lambda _e: self._mini_alpha(0.78))
+
+        # 画面区：点击=点手机，按住拖=滑手机；靠右/下边缘可拉大小
+        label = tk.Label(
+            outer, bg="#000000", fg="#8a8a8a",
+            font=("Microsoft YaHei UI", 9), text="手机画面\n加载中…", justify="center",
+        )
+        label.pack(fill="both", expand=True)
+        label.bind("<Enter>", lambda _e: self._mini_alpha(1.0))
+        label.bind("<Leave>", lambda _e: self._mini_alpha(0.78))
+        label.bind("<ButtonPress-1>", self._mini_press)
+        label.bind("<B1-Motion>", self._mini_drag)
+        label.bind("<ButtonRelease-1>", self._mini_release)
+        label.bind("<Motion>", self._mini_hover)
+        label.bind("<Button-3>", self._mini_menu)
+
+        # 右下角缩放把手
+        grip = tk.Label(
+            outer, text="◢", bg="#101a26", fg="#7d93a8",
+            font=("Microsoft YaHei UI", 9), cursor="size_nw_se",
+        )
+        grip.place(relx=1.0, rely=1.0, anchor="se", width=16, height=16)
+        grip.bind("<ButtonPress-1>", self._mini_resize_press)
+        grip.bind("<B1-Motion>", self._mini_resize_drag)
+        grip.bind("<ButtonRelease-1>", self._mini_resize_release)
+        grip.bind("<Button-3>", self._mini_menu)
+
+        self.mini_win = top
+        self.mini_label = label
+        self._mini_grip = grip
+        self._mini_photo = None
+        self._mini_img_map = None
+        self._mini_moved = False
+        self._mini_resizing = ""
+        self._mini_touch = None
+        self.mini_active = True
+        self.root.withdraw()
+        top.deiconify()
+        top.update_idletasks()
+        self._render_mini()
+        self._log("迷你悬浮窗：直接在画面里点/滑操作手机；拖标题条移动，拖右下角改大小")
+
+    def _exit_mini(self) -> None:
+        self.mini_active = False
+        self._mini_resizing = ""
+        self._mini_touch = None
+        top, self.mini_win = self.mini_win, None
+        self.mini_label = None
+        self._mini_grip = None
+        self._mini_photo = None
+        self._mini_img_map = None
+        if top is not None:
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
+        self.root.deiconify()
+        self.root.lift()
+        self._restore_dialogs()
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        self.root.update_idletasks()
+        self._render_frame()
+        self._log("已从迷你悬浮窗回到主界面")
+
+    def _mini_alpha(self, value: float) -> None:
+        if self.mini_win is None:
+            return
+        try:
+            self.mini_win.attributes("-alpha", value)
+        except tk.TclError:
+            pass
+
+    # ---------- 迷你窗：拖顶部标题条移动窗口
+    def _mini_move_press(self, event: tk.Event) -> None:
+        self._mini_press_xy = (event.x_root, event.y_root)
+        if self.mini_win is not None:
+            self._mini_origin = (self.mini_win.winfo_x(), self.mini_win.winfo_y())
+
+    def _mini_move_drag(self, event: tk.Event) -> None:
+        if self.mini_win is None:
+            return
+        dx = event.x_root - self._mini_press_xy[0]
+        dy = event.y_root - self._mini_press_xy[1]
+        screen_w = self.mini_win.winfo_screenwidth()
+        nx = max(0, min(self._mini_origin[0] + dx, max(0, screen_w - self._mini_w)))
+        ny = max(0, self._mini_origin[1] + dy)
+        self._mini_x, self._mini_y = nx, ny
+        try:
+            self.mini_win.geometry(f"+{nx}+{ny}")
+        except tk.TclError:
+            pass
+
+    # ---------- 迷你窗：改大小（右下角把手 / 画面右、下边缘）
+    def _mini_apply_size(self, width: float, height: float) -> None:
+        if self.mini_win is None:
+            return
+        max_w = max(self.MINI_MIN_W, self.mini_win.winfo_screenwidth() - self._mini_x - 4)
+        max_h = max(self.MINI_MIN_H, self.mini_win.winfo_screenheight() - self._mini_y - 4)
+        width = int(max(self.MINI_MIN_W, min(max_w, width)))
+        height = int(max(self.MINI_MIN_H, min(max_h, height)))
+        if (width, height) == (self._mini_w, self._mini_h):
+            return
+        self._mini_w, self._mini_h = width, height
+        try:
+            self.mini_win.geometry(f"{width}x{height}+{self._mini_x}+{self._mini_y}")
+            self.mini_win.update_idletasks()
+        except tk.TclError:
+            return
+        self._render_mini()
+
+    def _mini_resize_press(self, event: tk.Event) -> None:
+        self._mini_resizing = "se"
+        self._mini_resize_start = (event.x_root, event.y_root, self._mini_w, self._mini_h)
+        self._mini_touch = None
+
+    def _mini_resize_drag(self, event: tk.Event) -> None:
+        if self.mini_win is None or not self._mini_resizing:
+            return
+        sx, sy, sw, sh = self._mini_resize_start
+        self._mini_apply_size(sw + (event.x_root - sx), sh + (event.y_root - sy))
+
+    def _mini_resize_release(self, _event: tk.Event) -> None:
+        self._mini_resizing = ""
+
+    # ---------- 迷你窗：画面里的点 / 滑 = 直接操作手机
+    def _mini_hover(self, event: tk.Event) -> None:
+        """鼠标靠近画面右/下边缘时换成缩放光标，提示这里能拖大小。"""
+        label = self.mini_label
+        if label is None:
+            return
+        w = label.winfo_width()
+        h = label.winfo_height()
+        near_e = event.x >= w - 6
+        near_s = event.y >= h - 6
+        if near_e and near_s:
+            cursor = "size_nw_se"
+        elif near_e:
+            cursor = "size_we"
+        elif near_s:
+            cursor = "size_ns"
+        else:
+            cursor = ""
+        try:
+            label.configure(cursor=cursor)
+        except tk.TclError:
+            pass
+
+    def _mini_press(self, event: tk.Event) -> None:
+        if self.mini_label is None:
+            return
+        self._mini_press_xy = (event.x_root, event.y_root)
+        self._mini_moved = False
+        self._mini_touch = None
+        # 画面右/下边缘 5px 内按下 → 当作拉大小，不点手机
+        w = self.mini_label.winfo_width()
+        h = self.mini_label.winfo_height()
+        near_e = event.x >= w - 5
+        near_s = event.y >= h - 5
+        if near_e or near_s:
+            if near_e and near_s:
+                self._mini_resizing = "se"
+            elif near_e:
+                self._mini_resizing = "e"
+            else:
+                self._mini_resizing = "s"
+            self._mini_resize_start = (event.x_root, event.y_root, self._mini_w, self._mini_h)
+            return
+        if self.locked or self.link_down or not self.serial:
+            return
+        self._mini_touch = (event.x, event.y, event.x, event.y)
+
+    def _mini_drag(self, event: tk.Event) -> None:
+        if self._mini_resizing:
+            if self.mini_win is None:
+                return
+            sx, sy, sw, sh = self._mini_resize_start
+            dx = event.x_root - sx
+            dy = event.y_root - sy
+            new_w = sw + dx if "e" in self._mini_resizing else sw
+            new_h = sh + dy if "s" in self._mini_resizing else sh
+            self._mini_apply_size(new_w, new_h)
+            return
+        if not self._mini_touch:
+            return
+        x0, y0, _, _ = self._mini_touch
+        dx = event.x_root - self._mini_press_xy[0]
+        dy = event.y_root - self._mini_press_xy[1]
+        if abs(dx) + abs(dy) > 5:
+            self._mini_moved = True
+        self._mini_touch = (x0, y0, event.x, event.y)
+
+    def _mini_release(self, event: tk.Event) -> None:
+        if self._mini_resizing:
+            self._mini_resizing = ""
+            return
+        touch, self._mini_touch = self._mini_touch, None
+        if not touch or not self.serial:
+            return
+        x0, y0, x1, y1 = touch
+        start = self._mini_to_phone(x0, y0)
+        end = self._mini_to_phone(x1, y1)
+        if start is None or end is None:
+            return
+        try:
+            if not self._mini_moved:
+                self.controller.tap(self.serial, start[0], start[1])
+            else:
+                distance = math.hypot(x1 - x0, y1 - y0)
+                duration = max(180, min(1200, int(distance * 3)))
+                self.controller.swipe(self.serial, start[0], start[1], end[0], end[1], duration)
+        except ADBError as exc:
+            self._fail_input(exc)
+
+    def _mini_to_phone(self, x: int, y: int) -> tuple[int, int] | None:
+        """把迷你窗画面里的坐标换算成手机屏幕坐标。"""
+        info = self._mini_img_map
+        if not info or not self.phone_image:
+            return None
+        scale, offx, offy, disp_w, disp_h = info
+        if not (offx <= x <= offx + disp_w and offy <= y <= offy + disp_h):
+            return None
+        ref_w, ref_h = self.frame_size if self.frame_size[0] else self.phone_image.size
+        ratio_x = self.phone_size[0] / ref_w if self.phone_size[0] else 1.0
+        ratio_y = self.phone_size[1] / ref_h if self.phone_size[1] else 1.0
+        px = int((x - offx) / max(scale, 1e-4) * ratio_x)
+        py = int((y - offy) / max(scale, 1e-4) * ratio_y)
+        if self.phone_size[0]:
+            px = max(0, min(self.phone_size[0] - 1, px))
+        if self.phone_size[1]:
+            py = max(0, min(self.phone_size[1] - 1, py))
+        return px, py
+
+    def _mini_menu(self, event: tk.Event) -> None:
+        # 主窗在迷你态是 withdraw 的，tk.Menu 贴不出来 → 用自绘小菜单
+        self._show_tray_menu(
+            entries=[
+                ("回到主窗口", self._exit_mini),
+                None,
+                ("退出 PhoneMirror", self._on_close),
+            ],
+            x=event.x_root,
+            y=event.y_root,
+        )
+
+    def _mini_notice(self, text: str) -> None:
+        """迷你窗里没有画面可画时（锁屏/断线）给一行提示，别停着旧画面误导人。"""
+        if self.mini_label is None:
+            return
+        try:
+            self._mini_photo = None
+            self._mini_img_map = None
+            self.mini_label.configure(image="", text=text, fg="#e6a23c", font=("Microsoft YaHei UI", 10))
+        except tk.TclError:
+            pass
+
+    def _render_mini(self) -> None:
+        label = self.mini_label
+        if label is None or self.phone_image is None:
+            return
+        try:
+            w = max(self._mini_w - 2, 1)
+            h = max(self._mini_h - 2 - self.MINI_BAR_H, 1)
+            if w <= 20 or h <= 20:
+                return
+            source = self.phone_image
+            frame = source.copy()
+            frame.thumbnail((w, h), Image.Resampling.BILINEAR)
+            disp_w, disp_h = frame.size
+            scale = disp_w / max(source.width, 1)
+            offx = (w - disp_w) // 2
+            offy = (h - disp_h) // 2
+            # Tk Label 的 image 在标签内居中显示，这里的偏移要和它一致
+            self._mini_img_map = (scale, offx, offy, disp_w, disp_h)
+            self._mini_photo = ImageTk.PhotoImage(frame)
+            label.configure(image=self._mini_photo, text="", compound="center")
+        except (tk.TclError, ValueError):
+            pass
 
     def _set_status(self, text: str, error: bool = False) -> None:
         self.status_var.set(text)
@@ -1644,6 +3027,8 @@ class PhoneMirrorApp:
         self._log("手机已锁屏/息屏：画面被系统屏蔽（未自动读取键盘）")
         self._set_status(self.LOCK_HINT, error=True)
         self._draw_lock_overlay()
+        if self.mini_active:
+            self._mini_notice("手机已锁屏\n点小窗放大后解锁")
 
     # 一键流程要拉起的应用。默认钉钉，可在 settings.json 里用
     # target_package / target_activity 换成任意应用（查法：
@@ -1957,6 +3342,8 @@ class PhoneMirrorApp:
             "手机上如弹出「允许 USB 调试」请点允许",
             color="#d9534f",
         )
+        if self.mini_active:
+            self._mini_notice("设备已断开\n正在自动重连…")
 
     def _log(self, text: str) -> None:
         now = time.monotonic()
@@ -2401,12 +3788,69 @@ class PhoneMirrorApp:
                             self._log("已解锁，画面恢复")
                             self._set_status(self.ok_status, error=False)
                             self._render_frame()
+                elif event == "hotkey":
+                    if payload == "boss":
+                        self.toggle_boss()
+                    elif payload == "mini":
+                        self.toggle_mini()
+                    elif payload == "stop":
+                        self._on_emergency_stop()
+                    elif payload == "brain":
+                        self.open_brain()
+                elif event == "hotkeys_ready":
+                    if isinstance(payload, dict):
+                        self._hotkey_labels.update(
+                            {k: v for k, v in payload.items() if isinstance(v, str) and v}
+                        )
+                    self.hotkey_var.set(self._hotkey_hint_text())
+                    self._log(
+                        f"全局热键就绪：{self._hotkey_labels.get('boss', '--')} 隐身 · "
+                        f"{self._hotkey_labels.get('mini', '--')} 迷你 · "
+                        f"{self._hotkey_labels.get('stop', '--')} 代驾接管 · "
+                        f"{self._hotkey_labels.get('brain', '--')} 副脑"
+                    )
+                elif event == "hotkey_error":
+                    what = {
+                        "boss": "老板键", "mini": "迷你悬浮窗", "stop": "代驾接管键", "brain": "副脑呼出键",
+                    }.get(payload, str(payload))
+                    self._log(f"{what}的热键都被别的软件占用了；界面上的按钮仍可用")
+                elif event == "sprite_notifs":
+                    if self.notif_sprite is not None and isinstance(payload, list):
+                        self.notif_sprite.handle_items(payload)
+                elif event == "portal_result":
+                    message, ok = payload
+                    self._set_status(message, error=not ok)
+                    self._log(message)
+                    try:
+                        if ok:
+                            import winsound
+                            winsound.MessageBeep()
+                    except Exception:
+                        pass
+                elif event == "tray":
+                    if payload == "show":
+                        self.show_main_window()
+                    elif payload == "menu":
+                        self._show_tray_menu()
+                    elif payload == "mini":
+                        self._enter_mini_from_tray()
+                    elif payload == "quit":
+                        self._on_close()
+                elif event == "tray_ready":
+                    self._log("托盘图标已就绪：左键或右键菜单「显示主窗口」恢复，右键可退出")
+                elif event == "tray_error":
+                    self._log(str(payload))
                 elif event == "error":
                     self._set_status(payload, error=True)
                     self._log(payload)
         except queue.Empty:
             pass
-        self.root.after(40, self._poll_events)
+        except Exception as exc:
+            self._log(f"事件处理异常：{exc}")
+        try:
+            self.root.after(40, self._poll_events)
+        except tk.TclError:
+            pass
 
     def _render_frame(self) -> None:
         if self.link_down:
@@ -2549,7 +3993,30 @@ class PhoneMirrorApp:
             self._fail_input(exc)
 
     def _on_close(self) -> None:
+        try:
+            if self.brain_window is not None and self.brain_window.winfo_exists():
+                self.brain_window.shutdown()
+        except Exception:
+            pass
+        try:
+            if self.autopilot_dlg is not None and self.autopilot_dlg.winfo_exists():
+                self.autopilot_dlg.emergency_stop("退出程序")
+        except Exception:
+            pass
+        try:
+            if self.notif_sprite is not None:
+                self.notif_sprite.shutdown()
+        except Exception:
+            pass
         self.stop_event.set()
+        if self.hotkey_thread is not None:
+            self.hotkey_thread.stop()
+        if self.mini_win is not None:
+            try:
+                self.mini_win.destroy()
+            except tk.TclError:
+                pass
+            self.mini_win = None
         self._save_settings()
         if self.capture_thread:
             self.capture_thread.interrupt()
@@ -2564,7 +4031,7 @@ class PhoneMirrorApp:
 
 
 def main() -> None:
-    root = tk.Tk()
+    root = TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
     PhoneMirrorApp(root)
     root.mainloop()
 

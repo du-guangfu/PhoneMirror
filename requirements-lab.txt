@@ -1,0 +1,9 @@
+# 黑科技五件套的可选依赖（不装也能跑主程序，只是 OCR / 拖放不可用）
+# pip install -r requirements-lab.txt
+tkinterdnd2>=0.4.0
+opencv-python>=4.8.0
+rapidocr-onnxruntime>=1.3.0
+# 注意：onnxruntime 1.31+ 在部分 Windows + Python3.12 环境导入会崩溃，锁 1.20.1 稳定
+onnxruntime==1.20.1
+# 副脑语音播报（可选；不装则副脑静默，只显示文字）
+pywin32>=306
